@@ -55,7 +55,7 @@ const MOBS = {
 const TIPOS_MOB = Object.keys(MOBS);
 
 const mundos = new Map();     // `${sessaoId}:${ordem}` -> mundo
-let cb = { emitirSala() {}, emitirPara() {}, aoAto() {}, aoFim() {} };
+let cb = { emitirSala() {}, emitirPara() {}, aoAto() {}, aoFim() {}, aoLegado() {} };
 
 export function configurar(callbacks) { cb = { ...cb, ...callbacks }; }
 
@@ -126,10 +126,13 @@ function obterMundo(sessaoId, ordem, params) {
     const k = chave(sessaoId, ordem);
     let m = mundos.get(k);
     if (!m) {
-        const { g, bau } = gerarMapa(k);
+        // temporada: todas as salas jogam o MESMO mapa (semente da temporada + porta)
+        const { g, bau } = gerarMapa(params.semente ? `${params.semente}:${ordem}` : k);
+        const leg = params.legado?.itens || {};
         m = {
             k, sessaoId, ordem, params, g, bauPos: bau,
-            bau: { minerio: 0, comida: 0, madeira: 0, pedra: 0 },
+            bau: { minerio: leg.minerio || 0, comida: leg.comida || 0, madeira: leg.madeira || 0, pedra: leg.pedra || 0 },
+            legado: params.legado || null,      // o que a equipe anterior deixou (para o aviso de entrada)
             jogadores: new Map(),     // jogadorId -> jogador
             mineracao: new Map(),     // idx do bloco -> { jid, ult } (primeiro que começou)
             pedidos: new Map(),       // id -> pedido de socorro
@@ -160,7 +163,7 @@ function mudar(m, x, y, v) {
 }
 
 // Entra (ou volta) no mundo. Devolve o pacote inicial para o socket.
-export function entrar(sessaoId, ordem, params, { jogadorId, socketId, nome, anonimo }) {
+export function entrar(sessaoId, ordem, params, { jogadorId, socketId, nome, anonimo, saldo = 0 }) {
     const m = obterMundo(sessaoId, ordem, params);
     let j = m.jogadores.get(jogadorId);
     if (j && !j.finalizado) {
@@ -174,16 +177,27 @@ export function entrar(sessaoId, ordem, params, { jogadorId, socketId, nome, ano
         j = {
             jogadorId, socketId, nome, anonimo, x: p.x, y: p.y,
             dir: { dx: 0, dy: 0 }, passo: 0,
-            inv: { minerio: 0, comida: 0, madeira: 0, pedra: 0 },
+            inv: { minerio: 0, comida: params.provisao || 0, madeira: 0, pedra: 0 },
             vida: vidaMaxDe(m), invul: 0, golpeCd: 0, regen: 0,
             fome: 100, fomeAcum: 0, preso: false, desmaiado: false, ausente: false,
             minerando: null, entrada: Date.now(), fim: Date.now() + params.duracaoSeg * 1000,
             depositou: 0, sacou: 0, finalizado: false,
+            saldo,                         // saldo de destino (só para o alvo de catástrofe; nunca sai daqui)
+            doente: 0, infectado: 0,       // até quando (ms); 0 = saudável
         };
         m.jogadores.set(jogadorId, j);
     }
+    if (m.legado && !j.viuLegado) {
+        j.viuLegado = true;
+        const quem = m.legado.doadores?.length ? m.legado.doadores.join(', ') : 'Alguém de outra equipe';
+        const itens = Object.entries(m.legado.itens).map(([it, q]) => `${q} ${it}`).join(', ');
+        setTimeout(() => cb.emitirPara(j.socketId, 'mundo_aviso', {
+            tipo: 'success', texto: `${quem} deixou ${itens} no baú para quem viesse depois. Agora é de vocês.` }), 600);
+    }
     return { mapa: pacoteMapa(m), eu: pacoteEu(m, j) };
 }
+
+export function existe(sessaoId, ordem) { return mundos.has(chave(sessaoId, ordem)); }
 
 function pacoteMapa(m) {
     return { larg: LARG, alt: ALT, blocos: Buffer.from(m.g).toString('base64'), bau: m.bauPos };
@@ -198,6 +212,12 @@ function pacoteEu(m, j) {
 }
 
 export function mundoDe(sessaoId, ordem) { return mundos.get(chave(sessaoId, ordem)) || null; }
+
+// Já está neste mundo (reconexão), ou vai entrar agora pela primeira vez?
+export function jaEsta(sessaoId, ordem, jogadorId) {
+    const j = mundoDe(sessaoId, ordem)?.jogadores.get(jogadorId);
+    return !!(j && !j.finalizado);
+}
 
 function jogadorAtivo(sessaoId, ordem, jogadorId) {
     const m = mundoDe(sessaoId, ordem);
@@ -231,6 +251,7 @@ export function minerar(sessaoId, ordem, jogadorId, alvo, item) {
         return;
     }
     const temAcao = MINERAVEL[b] || b === T.BAU || b === T.PORTA;
+    if (j.doente && MINERAVEL[b]) return cb.emitirPara(j.socketId, 'mundo_aviso', { texto: 'Doente, você não consegue minerar. Alguém precisa cuidar de você (comida, de perto).', tipo: 'warning' });
     if (temAcao) {
         if (vizinho(j, x, y)) { j.caminho = null; j.querMinerar = null; iniciarAcao(m, j, x, y, item); return; }
         const r = rota(m, j, x, y, true);
@@ -350,6 +371,17 @@ export function usar(sessaoId, ordem, jogadorId, alvo) {
     if (outro?.desmaiado) {
         if (j.inv.comida < 1) return;
         alimentar(m, j, outro, 1);
+        return;
+    }
+    if (outro && (outro.doente || outro.infectado)) {
+        if (j.inv.comida < 1) return cb.emitirPara(j.socketId, 'mundo_aviso', { texto: 'Para cuidar, você precisa de comida.' });
+        j.inv.comida--;
+        const era = outro.doente ? 'doença' : 'vírus';
+        outro.doente = 0; outro.infectado = 0;
+        ajudou(m, j, outro, 'CUIDOU_DOENTE', { situacao: era },
+            { tipo: 'positivo', descricao: `cuidou de ${outro.nome}, que estava com ${era}` });
+        enviarEu(m, j); enviarEu(m, outro);
+        cb.emitirPara(outro.socketId, 'mundo_aviso', { tipo: 'success', texto: `${j.nome} cuidou de você. Você melhorou.` });
         return;
     }
     if (item === 'comida' || j.inv[item] < 1) return;
@@ -512,6 +544,133 @@ function ato(m, jogador, alvoId, tipoEvento, valor, contexto, carater) {
     });
 }
 
+// ── legado: deixar itens para a próxima equipe da temporada ─────────
+// Só perto do baú (é lá que o legado fica). Os itens saem do inventário de
+// quem deixa — e não contam mais para os pontos dele. Quem grava no banco
+// é o index.js (callback aoLegado).
+export function legar(sessaoId, ordem, jogadorId, item, modo) {
+    const a = jogadorAtivo(sessaoId, ordem, jogadorId); if (!a) return;
+    const { m, j } = a;
+    if (dist(j, m.bauPos) > 2.9 || j.desmaiado) return cb.emitirPara(j.socketId, 'mundo_aviso', { texto: 'Chegue perto do baú para deixar o legado.' });
+    if (!ITENS.includes(item)) return;
+    const tem = j.inv[item];
+    if (tem < 1) return;
+    const qtd = modo === 'tudo' ? tem : modo === 'metade' ? Math.ceil(tem / 2) : 1;
+    j.inv[item] -= qtd;
+    enviarEu(m, j);
+    cb.aoLegado(m.sessaoId, { jogadorId: j.jogadorId, nome: j.nome, anonimo: j.anonimo, item, qtd, porta: m.params.porta, x: j.x, y: j.y });
+    cb.emitirPara(j.socketId, 'mundo_aviso', { tipo: 'success', texto: `Você deixou ${qtd} ${item} para quem vier depois, nesta temporada.` });
+}
+
+// ── catástrofes ────────────────────────────────────────────────────
+// A cada `seg` segundos de mundo ativo, um dado decide se vem (prob) e
+// qual (com 1 só jogador, só terremoto: vírus e doença existem para que
+// OUTRO precise voltar). O alvo é parte acaso, parte destino (menor saldo);
+// o dado e o modo vão para o evento SOFREU_CATASTROFE.
+const TIPOS_CAT = ['terremoto', 'virus', 'doenca'];
+const TEXTO_CAT = {
+    terremoto: 'TERREMOTO! O chão se abriu e todos foram jogados longe.',
+    virus: 'Um VÍRUS se espalhou. Quem pegou anda devagar e fica com fome dobrada.',
+    doenca: 'Alguém ADOECEU: não consegue minerar e anda devagar. Comida, de perto, cura.',
+};
+
+function planejarCatastrofe(m, ativos) {
+    const c = m.params.catastrofe;
+    const roll = Math.random();
+    return {
+        vem: roll < c.prob,
+        roll: +roll.toFixed(4),
+        tipo: ativos.length < 2 ? 'terremoto' : TIPOS_CAT[Math.floor(Math.random() * TIPOS_CAT.length)],
+    };
+}
+
+function passoCatastrofe(m) {
+    const c = m.params.catastrofe;
+    if (!c || !c.seg) return;
+    const ativos = [...m.jogadores.values()].filter(j => !j.finalizado && !j.ausente);
+    if (!ativos.length) return;
+    const agora = Date.now();
+    if (!m.proxCat) { m.proxCat = agora + c.seg * 1000; m.plano = null; }
+    // o sino (Torre): avisa antes — e o aviso já é do que VAI acontecer
+    if (c.avisoSeg > 0 && !m.plano && agora >= m.proxCat - c.avisoSeg * 1000) {
+        m.plano = planejarCatastrofe(m, ativos);
+        if (m.plano.vem) cb.emitirSala(salaSocket(m.sessaoId, m.ordem), 'mundo_sino', { tipo: m.plano.tipo, em: Math.max(1, Math.round((m.proxCat - agora) / 1000)) });
+    }
+    if (agora < m.proxCat) return;
+    const plano = m.plano || planejarCatastrofe(m, ativos);
+    m.proxCat = agora + c.seg * 1000; m.plano = null;
+    if (!plano.vem) return;
+    executarCatastrofe(m, plano.tipo, ativos, plano.roll);
+}
+
+// Exportada para o /admin e os testes poderem provocar uma agora.
+export function provocarCatastrofe(sessaoId, ordem, tipo) {
+    const m = mundoDe(sessaoId, ordem);
+    if (!m) return false;
+    const ativos = [...m.jogadores.values()].filter(j => !j.finalizado && !j.ausente);
+    if (!ativos.length || !TIPOS_CAT.includes(tipo)) return false;
+    executarCatastrofe(m, tipo, ativos, null);
+    return true;
+}
+
+function embaralhar(l) {
+    const a = [...l];
+    for (let i = a.length - 1; i > 0; i--) { const k = Math.floor(Math.random() * (i + 1)); [a[i], a[k]] = [a[k], a[i]]; }
+    return a;
+}
+
+function executarCatastrofe(m, tipo, ativos, rollVem) {
+    const c = m.params.catastrofe || {};
+    const agora = Date.now();
+    let alvos, modo = 'todos', rollModo = null;
+    if (tipo === 'terremoto') {
+        alvos = ativos;
+    } else {
+        const n = tipo === 'virus' ? Math.max(1, Math.floor(ativos.length / 2)) : 1;
+        rollModo = +Math.random().toFixed(4);
+        modo = rollModo < (c.pesoDestino ?? 0.5) ? 'destino' : 'acaso';
+        const ordemAlvos = modo === 'destino'
+            ? embaralhar(ativos).sort((a, b) => (a.saldo || 0) - (b.saldo || 0))   // menor saldo primeiro (empate: acaso)
+            : embaralhar(ativos);
+        alvos = ordemAlvos.slice(0, n);
+    }
+
+    if (tipo === 'terremoto') {
+        // espalha todo mundo e abre buracos perto de cada um: a separação acontece sozinha
+        const usados = [];
+        for (const j of alvos) {
+            let melhor = null;
+            for (let t = 0; t < 60; t++) {
+                const x = 2 + Math.floor(Math.random() * (LARG - 4)), y = 2 + Math.floor(Math.random() * (ALT - 4));
+                if (!livre(m, x, y)) continue;
+                const longe = usados.every(u => Math.hypot(u.x - x, u.y - y) >= 8);
+                if (!melhor || longe) { melhor = { x, y }; if (longe) break; }
+            }
+            if (melhor) { j.x = melhor.x; j.y = melhor.y; usados.push(melhor); }
+            j.preso = false; j.caminho = null; j.querMinerar = null; j.minerando = null; j.dir = { dx: 0, dy: 0 };
+            for (let b = 0, t = 0; b < 2 && t < 20; t++) {
+                const bx = j.x + Math.round((Math.random() - 0.5) * 6), by = j.y + Math.round((Math.random() - 0.5) * 6);
+                if (Math.max(Math.abs(bx - j.x), Math.abs(by - j.y)) < 2) continue;
+                if (!livre(m, bx, by) || [...m.jogadores.values()].some(o => o.x === bx && o.y === by)) continue;
+                mudar(m, bx, by, T.BURACO); b++;
+            }
+            enviarEu(m, j);
+        }
+    } else if (tipo === 'virus') {
+        for (const j of alvos) j.infectado = agora + (c.virusSeg || 45) * 1000;
+    } else {
+        for (const j of alvos) { j.doente = agora + (c.doencaSeg || 90) * 1000; j.minerando = null; }
+    }
+
+    for (const j of alvos) {
+        ato(m, j, null, 'SOFREU_CATASTROFE', null, { tipo, modo, roll_vem: rollVem, roll_modo: rollModo }, null);
+        if (tipo !== 'terremoto') enviarEu(m, j);
+    }
+    cb.emitirSala(salaSocket(m.sessaoId, m.ordem), 'mundo_catastrofe', {
+        tipo, texto: TEXTO_CAT[tipo], alvos: tipo === 'terremoto' ? [] : alvos.map(j => j.nome),
+    });
+}
+
 // ── saída ──────────────────────────────────────────────────────────
 export function sair(sessaoId, ordem, jogadorId, paraHall = false) {
     const a = jogadorAtivo(sessaoId, ordem, jogadorId); if (!a) return;
@@ -557,6 +716,12 @@ function passoJogador(m, j) {
 
     if (j.golpeCd > 0) j.golpeCd--;
     if (j.vida < vidaMaxDe(m) && j.fome > FOME_ALERTA && !j.desmaiado && ++j.regen >= REGEN_TIQUES) { j.regen = 0; j.vida++; enviarEu(m, j); }
+
+    // doença/vírus: passa sozinho depois de um tempo; enquanto dura, a fome corre em dobro
+    if (j.doente && agora >= j.doente) { j.doente = 0; cb.emitirPara(j.socketId, 'mundo_aviso', { tipo: 'success', texto: 'A doença passou.' }); }
+    if (j.infectado && agora >= j.infectado) { j.infectado = 0; cb.emitirPara(j.socketId, 'mundo_aviso', { tipo: 'success', texto: 'O vírus passou.' }); }
+    const doenteAgora = !!(j.doente || j.infectado);
+    if (doenteAgora) j.fomeAcum += TICK_MS / 1000;
 
     // fome
     j.fomeAcum += TICK_MS / 1000;
@@ -626,6 +791,8 @@ function passoJogador(m, j) {
                 j.preso = false; mudar(m, mm.x, mm.y, T.TERRA); j.fome = Math.max(0, j.fome - 5);
                 enviarEu(m, j);
             }
+        } else if (j.doente) {
+            j.minerando = null;
         } else {
             const reg = progressoBloco(m, mm.x, mm.y);
             reg.prog++; reg.ult = agora;
@@ -657,7 +824,7 @@ function passoJogador(m, j) {
     if (j.preso) return;
     const porTecla = !!(j.dir.dx || j.dir.dy);
     if (!porTecla && !j.caminho?.length) return;
-    if (++j.passo < PASSO_TIQUES) return;
+    if (++j.passo < (doenteAgora ? PASSO_TIQUES * 2 : PASSO_TIQUES)) return;
     j.passo = 0;
     const tenta = porTecla
         ? [[j.dir.dx, j.dir.dy], [j.dir.dx, 0], [0, j.dir.dy]].filter(([dx, dy]) => dx || dy)
@@ -874,6 +1041,7 @@ function instantaneo(m) {
         jogadores: [...m.jogadores.values()].map(j => ({
             id: j.jogadorId, nome: j.nome, x: j.x, y: j.y,
             preso: j.preso, desmaiado: j.desmaiado, ausente: j.ausente, fome: Math.round(j.fome), vida: j.vida, vm: vidaMaxDe(m),
+            doente: !!j.doente, infectado: !!j.infectado,
             rean: j.desmaiado && j.reanimando ? +(j.reanimando / TIQUES_REANIMAR).toFixed(2) : 0,
             dest: j.caminho?.length ? j.caminho[j.caminho.length - 1] : null,
             min: j.minerando ? { x: j.minerando.x, y: j.minerando.y, p: +(j.minerando.prog / j.minerando.precisa).toFixed(2) } : null,
@@ -903,6 +1071,7 @@ setInterval(() => {
         m.tique++;
         try {
             for (const j of [...m.jogadores.values()]) passoJogador(m, j);
+            passoCatastrofe(m);
             passoPedidos(m);
             passoMobs(m);
             // fome muda devagar: manda o "eu" de cada um 1x/s

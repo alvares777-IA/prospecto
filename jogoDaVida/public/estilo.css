@@ -206,3 +206,38 @@ body { transition: background-color .4s ease; }
     font-weight: 500; letter-spacing: 0; line-height: 1.25; text-align: center; max-width: 120px;
     display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
 }
+
+
+/* ── Destino: aura, recibo, porta trancada ───────────────────────── */
+body.aura-quente::before, body.aura-fria::before {
+  content: ''; position: fixed; inset: 0; pointer-events: none; z-index: 1;
+  transition: background .8s;
+}
+body.aura-quente::before { background: radial-gradient(ellipse at 50% 0%, rgba(255,170,60,.16), rgba(255,140,40,.05) 60%, transparent 80%); }
+body.aura-fria::before   { background: radial-gradient(ellipse at 50% 0%, rgba(90,160,255,.16), rgba(60,120,220,.06) 60%, transparent 80%); }
+body.aura-quente.aura-fria::before { background: linear-gradient(90deg, rgba(255,170,60,.10), rgba(90,160,255,.10)); }
+
+.recibo-fundo { position: fixed; inset: 0; background: rgba(4,7,18,.78); display: flex; align-items: center; justify-content: center; z-index: 2000; padding: 16px; }
+.recibo-cartao { background: #111a33; border: 1px solid #3b4a72; border-radius: 14px; padding: 22px 24px; max-width: 460px; width: 100%;
+  box-shadow: 0 20px 60px rgba(0,0,0,.6); animation: reciboEntra .7s ease-out; }
+@keyframes reciboEntra { from { opacity: 0; transform: translateY(12px) scale(.97); } to { opacity: 1; transform: none; } }
+.recibo-titulo { font-size: 1.15rem; font-weight: 700; margin-bottom: .5rem; letter-spacing: .02em; }
+.recibo-efeito { font-size: 1rem; margin-bottom: .9rem; }
+.recibo-frase { font-style: italic; color: #fbbf24; margin-top: .2rem; }
+
+.hall-tranca { margin-top: .5rem; padding: .4rem .6rem; border: 1px dashed #b45309; border-radius: 8px; background: rgba(180,83,9,.12); font-size: .9rem; }
+.hall-acoes .hall-segurar { border-color: #16a34a; }
+
+.folego-info { max-width: 360px; }
+
+/* ── Praça ──────────────────────────────────────────────────────── */
+.praca-linha { display: flex; align-items: center; gap: .5rem; margin-bottom: .25rem; }
+.praca-rot { min-width: 74px; }
+.praca-mao { border: 1px solid #a16207; background: rgba(161,98,7,.12); border-radius: 10px; padding: .5rem .7rem; }
+.praca-ganho { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem; margin-bottom: .3rem; }
+
+/* ── Recados nas portas ─────────────────────────────────────────── */
+.recados .recado { padding: .3rem .5rem; border-left: 3px solid #a16207; background: rgba(161,98,7,.10); margin-bottom: .3rem; border-radius: 4px; }
+.recado-texto { font-style: italic; }
+.recado-oferta { border: 1px dashed #64748b; border-radius: 8px; padding: .5rem .6rem; }
+.praca-linha .progress, .folego-info .progress { background: #1e2a45; }

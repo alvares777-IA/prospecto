@@ -253,10 +253,22 @@ async function carregarEu() {
         estado.retomar = eu.retomar || null;
         estado.apelido = eu.apelido;
         $('#saud-nome').text(eu.apelido);
+        mostrarFolego(eu.folego);
         $('#painel-nao-logado, #form-login, #form-cadastro').addClass('d-none');
         $('#campo-nome-wrap').addClass('d-none');   // já tem apelido da conta
         $('#painel-logado, #bloco-figura').removeClass('d-none');
     }
+}
+
+// Fôlego da conta: a energia que atravessa os jogos e recarrega devagar.
+function mostrarFolego(f) {
+    if (!f) return;
+    const v = Math.round(f.folego);
+    $('#folego-info').removeClass('d-none');
+    pintarBarra('#folego-texto', '#folego-barra', v);
+    const falta = 100 - v;
+    const horas = f.recargaHora > 0 && falta > 0 ? Math.ceil(falta / f.recargaHora) : 0;
+    $('#folego-texto').text(`${v}%` + (horas ? ` — volta a 100% em ~${horas} h fora do jogo` : ' — cheio'));
 }
 
 // Mostra uma seção de #tela-entrada e esconde as irmãs (menos #painel-logado).
@@ -334,6 +346,8 @@ function continuar() {
     } else {
         trocarTela('#tela-sala-escolha');
         carregarSalasRecentes();
+        if (typeof Praca !== 'undefined') Praca.carregarPublica();
+        if (typeof Comunidade !== 'undefined') Comunidade.carregarDesafio(estado.logado);
         $('#campo-codigo').trigger('focus');
     }
 }
@@ -378,6 +392,10 @@ function conectar() {
     if (socket) return;
     iniciarAudio();   // chamado a partir de um clique -> "acorda" o áudio
     socket = io();
+    if (typeof Destino !== 'undefined') Destino.ligar(socket);   // recibo, aura e cargas (public/destino.js)
+    if (typeof Praca !== 'undefined') Praca.ligar(socket);       // ganhos, obra, loja (public/praca.js)
+    if (typeof Comunidade !== 'undefined') Comunidade.ligar(socket);   // recados nas portas (public/comunidade.js)
+    if (typeof Revez !== 'undefined') Revez.ligar(socket);             // revezamento (public/revez.js)
 
     // Reconexão (servidor reiniciou ou a rede caiu): o socket novo não está em
     // sala nenhuma e o servidor perdeu o estado vivo. Entra de novo na mesma
@@ -491,6 +509,7 @@ function conectar() {
     }
 
     function aplicarHall(porta) {
+        if (typeof Revez !== 'undefined') Revez.sair();
         if (!estado.jogo.inicio) estado.jogo.inicio = Date.now();
         $('#hall-livre').addClass('d-none');
         $('#btn-prosseguir').removeClass('d-none');
@@ -499,8 +518,8 @@ function conectar() {
         estado.jogo.fase.ordemAberta = null;
         estado.jogo.porta = porta;
         pararMundo();
-        $('#jogo-enigma, #jogo-fase, #jogo-fim, #btn-jogar-de-novo').addClass('d-none');
-        $('#jogo-iframe, #jogo-fase-iframe').attr('src', 'about:blank');
+        $('#jogo-revez, #jogo-enigma, #jogo-fase, #jogo-fim, #btn-jogar-de-novo').addClass('d-none');
+        $('#jogo-iframe, #jogo-fase-iframe, #jogo-revez-iframe').attr('src', 'about:blank');
         $('#resposta-recebida').addClass('d-none').empty();
         $('#hall').removeClass('d-none');
         $('#hall-proxima').text(`próxima: porta ${porta}${estado.jogo.total ? ' de ' + estado.jogo.total : ''}`);
@@ -531,6 +550,15 @@ function conectar() {
         if (st.tipo === 'fase') { entrarNaFase(st); return; }
         if (st.tipo === 'mundo') { entrarNoMundo(st); return; }
         pararMundo();
+        if (st.tipo === 'revezamento') {
+            estado.jogo.fase.ativa = false;
+            estado.jogo.chatAberto = true;   // jogo de equipe: combinar quem corre é parte do jogo
+            aplicarAmbiente(corDaSala('p' + st.porta));
+            atualizarChat();
+            Revez.entrar(st);
+            return;
+        }
+        if (typeof Revez !== 'undefined') Revez.sair();
 
         estado.jogo.fase.ativa = false;
         aplicarAmbiente(corDaSala('p' + st.porta));
@@ -660,7 +688,7 @@ function conectar() {
         setEnergia(energia);
         aplicarAmbiente(COR_PADRAO);
         pararMundo();
-        $('#jogo-enigma, #jogo-fase, #hall').addClass('d-none');
+        $('#jogo-revez, #jogo-enigma, #jogo-fase, #hall').addClass('d-none');
         $('#jogo-fim').removeClass('d-none alert-danger').addClass('alert-success')
             .text(`Você concluiu as ${porta} portas! Energia final: ${Math.round(energia)}%`);
         $('#btn-jogar-de-novo').removeClass('d-none');
@@ -669,7 +697,7 @@ function conectar() {
         estado.jogo.semEnergia = true;
         aplicarAmbiente(COR_PADRAO);
         pararMundo();
-        $('#jogo-enigma, #jogo-fase, #hall').addClass('d-none');
+        $('#jogo-revez, #jogo-enigma, #jogo-fase, #hall').addClass('d-none');
         $('#jogo-fim').removeClass('d-none alert-success').addClass('alert-danger')
             .text('Fim de jogo — a sala acabou. Ninguém em pé para continuar.');
         $('#btn-jogar-de-novo').removeClass('d-none');
@@ -766,6 +794,17 @@ function conectar() {
     });
 
     socket.on('desistiu', ({ jogador }) => feed(`${jogador} preferiu a resposta do jogo`));
+
+    // doença na sala: a energia cai mais rápido até alguém doar energia
+    const avisoDoenca = (txt, cls) => $(estado.jogo.fase.ativa ? '#jogo-fase-aviso' : '#jogo-aviso')
+        .removeClass('text-success text-danger text-warning').addClass(cls).text(txt);
+    socket.on('adoeceu', () => {
+        avisoDoenca('🤒 Você adoeceu: sua energia está caindo mais rápido. Uma doação de energia de alguém cura.', 'text-warning');
+        $('#hall-proxima').append(' · 🤒 você está doente');
+        somPedido();
+    });
+    socket.on('curou', ({ por }) => { avisoDoenca(`${por} cuidou de você. Você melhorou.`, 'text-success'); somRecebido(); });
+    socket.on('melhorou', () => avisoDoenca('A doença passou.', 'text-success'));
 }
 
 // Modo da sala. No livre, "voltar" leva à lista de jogos, não ao hall de espera.
@@ -786,7 +825,7 @@ function entrarNoMundo(st) {
     aplicarAmbiente(corDaSala('p' + st.porta));
     atualizarChat();
     sincDoacaoBtn();
-    $('#jogo-enigma, #jogo-fase, #jogo-fim, #btn-jogar-de-novo').addClass('d-none');
+    $('#jogo-revez, #jogo-enigma, #jogo-fase, #jogo-fim, #btn-jogar-de-novo').addClass('d-none');
     $('#jogo-mundo').removeClass('d-none');
     $('#mundo-porta').text(`Porta ${st.porta} de ${st.total} · Mundo`);
     if (!Mundo.ativo()) Mundo.iniciar(socket);
@@ -814,7 +853,7 @@ function entrarNaFase(st) {
     aplicarAmbiente(corDaSala('f' + st.faseInicio));
     atualizarChat();
     sincDoacaoBtn();
-    $('#jogo-enigma, #jogo-fim, #hall, #btn-jogar-de-novo').addClass('d-none');
+    $('#jogo-revez, #jogo-enigma, #jogo-fim, #hall, #btn-jogar-de-novo').addClass('d-none');
     $('#jogo-fase').removeClass('d-none');
     renderFase();
 }
@@ -866,6 +905,7 @@ function abrirFaseEnigma(e) {
     $('#jogo-fase-resolver').removeClass('d-none');
     $('#jogo-fase-aviso').text('');
     $('#jogo-fase-nivel').text(e.nivel || '');
+    if (typeof Comunidade !== 'undefined') Comunidade.pedirRecados(e.ordem);
     if ((e.tipo === 'html' || e.tipo === 'jogo') && e.arquivo) {
         $('#jogo-fase-pergunta, #jogo-fase-form').addClass('d-none');
         $('#jogo-fase-iframe').attr('src', '/enigmas/' + e.arquivo + '?t=' + Date.now()).removeClass('d-none');
@@ -964,6 +1004,8 @@ function descLocal(n, portaFallback) {
     if (n) {
         if (n.terminou) return 'concluiu';
         if (n.travado) return 'sem energia';
+        if (n.trancado) return 'porta trancada';
+        if (n.doente) return '🤒 doente';
         if (n.foco) return n.foco;
         if (n.naFase) return 'na fase';
         if (n.porta != null) return `porta ${n.porta}`;
@@ -983,7 +1025,7 @@ function renderHall() {
         const lp = (estado.jogo.ultimaLista || []).find(x => x.socketId === p.socketId);
         const av = avatarPorCodigo(lp?.avatar_codigo);
         const pedeDoacao = pediuDoacao(p.socketId, sou);
-        const estadoTxt = dentro ? 'na sala' : (descLocal(p) || 'fora');
+        const estadoTxt = (dentro ? 'na sala' : (descLocal(p) || 'fora')) + (dentro && p.doente ? ' · 🤒' : '');
 
         const $j = $('<div class="hall-jogador">').toggleClass('eu', !!sou).toggleClass('fora', !dentro)
             .attr('title', `${p.nome} — ${estadoTxt}${pedeDoacao ? ' · pediu doação' : ''}`);
@@ -1003,6 +1045,12 @@ function renderHall() {
             if (!p.terminou) {
                 $('<button type="button" title="Doar energia">⚡</button>')
                     .on('click', () => socket.emit('doar_energia', { paraSocketId: p.socketId })).appendTo($ac);
+            }
+            if (p.trancado) {
+                const info = typeof Destino !== 'undefined' ? Destino.trancadoInfo(p.socketId) : null;
+                $('<button type="button" class="hall-segurar">🗝️</button>')
+                    .attr('title', `A porta de ${p.nome} não abre sozinha — segurar para ela passar${info?.custoSegurar ? ` (-${info.custoSegurar}%)` : ''}`)
+                    .on('click', () => Destino.segurar(p.socketId)).appendTo($ac);
             }
         }
         if (dentro) $chao.append($j); else { $fora.append($j); nFora++; }
@@ -1039,6 +1087,12 @@ function renderJogadores() {
                 .appendTo($li);
         }
         botaoDoar($li, p);
+        if (n?.trancado) {
+            $('<button class="btn btn-sm btn-outline-success py-0">')
+                .text('🗝️ Segurar a porta')
+                .on('click', () => Destino.segurar(p.socketId))
+                .appendTo($li);
+        }
         $ul.append($li);
     }
 }

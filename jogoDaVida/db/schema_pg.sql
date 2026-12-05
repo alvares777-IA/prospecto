@@ -200,6 +200,22 @@ CREATE TABLE IF NOT EXISTS limiar (
   CONSTRAINT ck_histerese CHECK (pontos_saida <= pontos_entrada)
 );
 
+-- Limiar também para BAIXO (punição). direcao = 1: entra com saldo >= entrada
+-- e fica enquanto saldo >= saida. direcao = -1: entra com saldo <= entrada e
+-- fica enquanto saldo <= saida (ex.: entra em -30, só sai em -20).
+-- `efeito_codigo` pode listar formas alternativas separadas por '|': o banco
+-- sorteia UMA ao disparar e grava o dado (a aleatoriedade decide a forma).
+ALTER TABLE limiar ADD COLUMN IF NOT EXISTS direcao SMALLINT NOT NULL DEFAULT 1;
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_histerese') THEN
+    ALTER TABLE limiar DROP CONSTRAINT ck_histerese;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_histerese_dir') THEN
+    ALTER TABLE limiar ADD CONSTRAINT ck_histerese_dir
+      CHECK (direcao IN (1, -1) AND (pontos_saida - pontos_entrada) * direcao <= 0);
+  END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS estado_limiar (
   jogador_id  BIGINT       NOT NULL REFERENCES jogador(id),
   eixo        VARCHAR(30)  NOT NULL REFERENCES eixo_destino(codigo),
@@ -220,6 +236,14 @@ CREATE TABLE IF NOT EXISTS consequencia (
   tentativas     SMALLINT      NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_conseq_pendente ON consequencia (sessao_id) WHERE dt_entrega IS NULL;
+
+-- O recibo: qual evento fez o saldo cruzar o limiar (o recibo é reconstruído
+-- do `contexto` dele, nunca guardado pronto). dt_elegivel = o MOMENTO sorteado
+-- em que a consequência pode chegar (agora + atraso aleatório).
+ALTER TABLE consequencia ADD COLUMN IF NOT EXISTS evento_id   BIGINT REFERENCES evento(id);
+ALTER TABLE consequencia ADD COLUMN IF NOT EXISTS dt_elegivel TIMESTAMPTZ NOT NULL DEFAULT now();
+ALTER TABLE consequencia ADD COLUMN IF NOT EXISTS silenciosa  BOOLEAN NOT NULL DEFAULT false;
+CREATE INDEX IF NOT EXISTS ix_conseq_jogador_pend ON consequencia (jogador_id) WHERE dt_entrega IS NULL;
 
 
 -- ---------------------------------------------------------------------
@@ -319,13 +343,27 @@ CREATE TABLE IF NOT EXISTS carater (
 -- =====================================================================
 
 -- Ajusta os limiares do jogador num eixo e enfileira a consequência.
-CREATE OR REPLACE FUNCTION avaliar_limiares(p_jogador_id BIGINT, p_eixo VARCHAR)
+--   - Subiu de patamar (ou cruzou para o outro lado): consequência VISÍVEL,
+--     com o evento causador (recibo), forma sorteada entre as opções do
+--     limiar e momento sorteado (dt_elegivel). Os dois dados ficam no payload.
+--   - Recuou (histerese esgotou, voltou para patamar menor ou nenhum):
+--     consequência SILENCIOSA 'AURA' — só refaz o estado visual do jogador.
+--     Recuar nunca dá de novo o efeito do patamar de baixo.
+DROP FUNCTION IF EXISTS avaliar_limiares(BIGINT, VARCHAR);
+CREATE OR REPLACE FUNCTION avaliar_limiares(p_jogador_id BIGINT, p_eixo VARCHAR, p_evento_id BIGINT DEFAULT NULL)
 RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
-  v_saldo  INTEGER;
-  v_atual  BIGINT;
-  v_novo   BIGINT;
-  v_efeito VARCHAR(40);
+  v_saldo    INTEGER;
+  v_atual    BIGINT;
+  v_novo     BIGINT;
+  l_atual    limiar%ROWTYPE;
+  l_novo     limiar%ROWTYPE;
+  v_opcoes   TEXT[];
+  v_roll     NUMERIC;
+  v_atraso   NUMERIC;
+  v_min      NUMERIC;
+  v_max      NUMERIC;
+  v_efeito   VARCHAR(40);
 BEGIN
   SELECT COALESCE(pontos,0) INTO v_saldo
     FROM destino_saldo WHERE jogador_id = p_jogador_id AND eixo = p_eixo;
@@ -335,28 +373,53 @@ BEGIN
     FROM estado_limiar WHERE jogador_id = p_jogador_id AND eixo = p_eixo;
 
   -- Maior limiar (por ordem) cujo gatilho o saldo satisfaz, com histerese:
-  -- para SUBIR precisa de pontos_entrada; para PERMANECER basta pontos_saida.
+  -- para ENTRAR precisa de pontos_entrada; para PERMANECER basta pontos_saida.
+  -- `direcao` inverte a comparação nos limiares de baixo (punição).
   SELECT id INTO v_novo
     FROM limiar
    WHERE eixo = p_eixo
-     AND ( v_saldo >= pontos_entrada
-           OR (id = v_atual AND v_saldo >= pontos_saida) )
+     AND ( v_saldo * direcao >= pontos_entrada * direcao
+           OR (id = v_atual AND v_saldo * direcao >= pontos_saida * direcao) )
    ORDER BY ordem DESC, id DESC
    LIMIT 1;
 
-  IF COALESCE(v_novo, -1) <> COALESCE(v_atual, -1) THEN
-    INSERT INTO estado_limiar (jogador_id, eixo, limiar_id)
-    VALUES (p_jogador_id, p_eixo, v_novo)
-    ON CONFLICT (jogador_id, eixo)
-    DO UPDATE SET limiar_id = EXCLUDED.limiar_id, dt_entrada = now();
-
-    SELECT efeito_codigo INTO v_efeito FROM limiar WHERE id = COALESCE(v_novo, v_atual);
-
-    INSERT INTO consequencia (jogador_id, efeito_codigo, payload)
-    VALUES (p_jogador_id,
-            CASE WHEN v_novo IS NULL THEN v_efeito || '_OFF' ELSE v_efeito END,
-            jsonb_build_object('saldo', v_saldo));
+  IF COALESCE(v_novo, -1) = COALESCE(v_atual, -1) THEN
+    RETURN;
   END IF;
+
+  INSERT INTO estado_limiar (jogador_id, eixo, limiar_id)
+  VALUES (p_jogador_id, p_eixo, v_novo)
+  ON CONFLICT (jogador_id, eixo)
+  DO UPDATE SET limiar_id = EXCLUDED.limiar_id, dt_entrada = now();
+
+  IF v_atual IS NOT NULL THEN SELECT * INTO l_atual FROM limiar WHERE id = v_atual; END IF;
+  IF v_novo  IS NOT NULL THEN SELECT * INTO l_novo  FROM limiar WHERE id = v_novo;  END IF;
+
+  IF v_novo IS NULL
+     OR (v_atual IS NOT NULL AND l_novo.direcao = l_atual.direcao AND l_novo.ordem <= l_atual.ordem) THEN
+    -- recuou: só o estado visual muda, sem recibo e sem efeito novo
+    INSERT INTO consequencia (jogador_id, efeito_codigo, payload, evento_id, silenciosa)
+    VALUES (p_jogador_id, 'AURA', jsonb_build_object('eixo', p_eixo, 'saiu_de', l_atual.codigo), p_evento_id, true);
+    RETURN;
+  END IF;
+
+  -- a FORMA: sorteada entre as opções do limiar ('A|B|C')
+  v_opcoes := string_to_array(l_novo.efeito_codigo, '|');
+  v_roll   := random();
+  v_efeito := v_opcoes[1 + floor(v_roll * array_length(v_opcoes, 1))::int];
+
+  -- o MOMENTO: agora + atraso sorteado entre os parâmetros globais
+  v_min    := COALESCE(param('destino_atraso_min_seg', NULL, NULL), 0);
+  v_max    := GREATEST(v_min, COALESCE(param('destino_atraso_max_seg', NULL, NULL), v_min));
+  v_atraso := v_min + random() * (v_max - v_min);
+
+  INSERT INTO consequencia (jogador_id, efeito_codigo, payload, evento_id, dt_elegivel)
+  VALUES (p_jogador_id, v_efeito,
+          jsonb_build_object('limiar', l_novo.codigo, 'saldo', v_saldo,
+                             'roll_forma', round(v_roll, 4), 'opcoes', to_jsonb(v_opcoes),
+                             'atraso_seg', round(v_atraso, 1)),
+          p_evento_id,
+          now() + make_interval(secs => v_atraso));
 END $$;
 
 -- Aplica todas as regras ativas do tipo do evento. Grava o dado (roll) sempre,
@@ -426,7 +489,7 @@ BEGIN
       ON CONFLICT (jogador_id, eixo)
       DO UPDATE SET pontos = destino_saldo.pontos + EXCLUDED.pontos, dt_atualiz = now();
 
-      PERFORM avaliar_limiares(v_ev.ator_id, r.eixo);
+      PERFORM avaliar_limiares(v_ev.ator_id, r.eixo, v_ev.id);
     END IF;
   END LOOP;
 END $$;
@@ -462,27 +525,35 @@ BEGIN
 END $$;
 
 -- Outbox: devolve as pendentes da sessão E marca como entregues (não é GET).
+-- Só as que já chegaram ao seu momento (dt_elegivel) e só de quem está
+-- presente nesta sessão aberta. A consequência segue a CONTA: se o jogador
+-- não está em sala nenhuma, ela espera — e chega na próxima sala em que ele entrar.
+DROP FUNCTION IF EXISTS consumir_consequencias(BIGINT);
 CREATE OR REPLACE FUNCTION consumir_consequencias(p_sessao_id BIGINT)
 RETURNS TABLE (id BIGINT, jogador_id BIGINT, identificador VARCHAR,
-               efeito_codigo VARCHAR, payload JSONB)
+               efeito_codigo VARCHAR, payload JSONB, evento_id BIGINT, silenciosa BOOLEAN)
 LANGUAGE sql AS $$
   WITH pend AS (
     SELECT c.id
       FROM consequencia c
-      JOIN presenca p ON p.jogador_id = c.jogador_id
-                     AND p.sessao_id  = p_sessao_id
-                     AND p.dt_saida IS NULL
      WHERE c.dt_entrega IS NULL
+       AND c.dt_elegivel <= now()
+       AND EXISTS (SELECT 1 FROM presenca p JOIN sessao s ON s.id = p.sessao_id
+                    WHERE p.jogador_id = c.jogador_id
+                      AND p.sessao_id  = p_sessao_id
+                      AND p.dt_saida IS NULL
+                      AND s.dt_encerramento IS NULL)
+     ORDER BY c.dt_elegivel
      FOR UPDATE OF c SKIP LOCKED
   ),
   upd AS (
     UPDATE consequencia c
-       SET dt_entrega = now(), tentativas = tentativas + 1
+       SET dt_entrega = now(), tentativas = tentativas + 1, sessao_id = p_sessao_id
       FROM pend
      WHERE c.id = pend.id
-    RETURNING c.id, c.jogador_id, c.efeito_codigo, c.payload
+    RETURNING c.id, c.jogador_id, c.efeito_codigo, c.payload, c.evento_id, c.silenciosa
   )
-  SELECT u.id, u.jogador_id, j.identificador, u.efeito_codigo, u.payload
+  SELECT u.id, u.jogador_id, j.identificador, u.efeito_codigo, u.payload, u.evento_id, u.silenciosa
     FROM upd u JOIN jogador j ON j.id = u.jogador_id;
 $$;
 
@@ -781,3 +852,444 @@ CREATE TABLE IF NOT EXISTS jogo_estado (
   dt          TIMESTAMPTZ  NOT NULL DEFAULT now(),
   CONSTRAINT pk_jogo_estado PRIMARY KEY (sessao_id, jogador_id, enigma_id)
 );
+
+
+-- =====================================================================
+--  8. DESTINO ENTREGUE — recibo, efeitos que mudam o jogo
+--  (docs/proposta_jogabilidade.md, passo 1)
+--  Os atos dos enigmas (dar resposta, negar ajuda, doar energia, spoiler...)
+--  passam a ir para o ledger, não só para `carater`. Limiares nos três
+--  eixos, para cima (prêmio) e para baixo (punição), com histerese.
+-- =====================================================================
+
+INSERT INTO tipo_evento (codigo, descricao) VALUES
+  ('DEU_RESPOSTA',      'Deu a resposta a quem pediu ajuda'),
+  ('OFERECEU_AJUDA',    'Ofereceu ajuda a quem pediu'),
+  ('NEGOU_AJUDA',       'Negou ajuda a quem pediu e ficou com a energia dele'),
+  ('DOOU_ENERGIA',      'Doou energia a outro jogador'),
+  ('DESISTIU_ORGULHO',  'Pagou para o jogo revelar a resposta havendo parceiro à frente'),
+  ('SPOILER_CHAT',      'Pôs a resposta de um enigma no mural'),
+  ('SEGUROU_PORTA',     'Segurou a porta trancada para outro jogador passar'),
+  ('FORCOU_PORTA',      'Forçou sozinho uma porta trancada'),
+  ('USOU_PASSAGEM',     'Usou uma passagem livre'),
+  ('OUVIU_ECO',         'Ouviu o eco de um enigma')
+ON CONFLICT (codigo) DO NOTHING;
+
+INSERT INTO regra_destino (codigo, eixo, tipo_evento, peso, janela_seg,
+                           max_ocorrencias, exige_alvo_distinto, probabilidade) VALUES
+  ('DAR_RESPOSTA',      'SOLIDARIEDADE',  'DEU_RESPOSTA',      5, 1800, 4, 'S', 1),
+  ('OFERECER_AJUDA',    'SOLIDARIEDADE',  'OFERECEU_AJUDA',    3, 1800, 3, 'S', 0.6),
+  ('NEGAR_AJUDA',       'SOLIDARIEDADE',  'NEGOU_AJUDA',      -6, 1800, 5, 'N', 1),
+  ('DOAR_ENERGIA',      'GENEROSIDADE',   'DOOU_ENERGIA',      6, 1800, 4, 'S', 1),
+  ('DESISTIR_ORGULHO',  'SOLIDARIEDADE',  'DESISTIU_ORGULHO', -3, 3600, 3, 'N', 0.5),
+  ('SPOILER',           'CONFIABILIDADE', 'SPOILER_CHAT',     -8, 3600, 3, 'N', 1),
+  ('SEGURAR_PORTA',     'SOLIDARIEDADE',  'SEGUROU_PORTA',     6, 1800, 3, 'S', 1)
+ON CONFLICT (codigo) DO NOTHING;
+
+-- Limiares. Efeitos (o servidor sabe o que cada código FAZ; o cliente sabe
+-- como cada um APARECE):
+--   estado  : LUZ_QUENTE, LUZ_FRIA          (o ambiente muda enquanto durar)
+--   cargas  : PASSAGEM_LIVRE (atravessa uma porta sem o enigma)
+--             ECO            (uma pista anônima do enigma aberto)
+--             FOLEGO_EXTRA   (energia/fôlego de volta)
+--             PORTA_EM_DUPLA (a próxima porta só abre com outra pessoa)
+--             BOLSO_FURADO   (o próximo ganho da Praça vem pela metade)
+-- 'A|B' = a forma é sorteada no disparo (e o dado é gravado no payload).
+INSERT INTO limiar (eixo, codigo, ordem, direcao, pontos_entrada, pontos_saida, efeito_codigo, descricao) VALUES
+  ('SOLIDARIEDADE',  'SOLIDARIO_2',   2,  1,  60,  45, 'PASSAGEM_LIVRE|ECO|FOLEGO_EXTRA', 'Uma porta se abre, uma pista chega ou o fôlego volta'),
+  ('SOLIDARIEDADE',  'SOLIDARIO_3',   3,  1, 110,  90, 'PASSAGEM_LIVRE|FOLEGO_EXTRA',     'Outra passagem, ou mais fôlego'),
+  ('SOLIDARIEDADE',  'ISOLADO_1',     1, -1, -15,  -8, 'LUZ_FRIA',                        'O ambiente esfria para o jogador'),
+  ('SOLIDARIEDADE',  'ISOLADO_2',     2, -1, -35, -25, 'PORTA_EM_DUPLA',                  'A próxima porta não abre sozinha'),
+  ('SOLIDARIEDADE',  'ISOLADO_3',     3, -1, -70, -55, 'PORTA_EM_DUPLA|BOLSO_FURADO',     'Porta que exige outra pessoa, ou um ganho perdido'),
+  ('GENEROSIDADE',   'GENEROSO_1',    1,  1,  25,  15, 'FOLEGO_EXTRA|ECO',                'Fôlego de volta, ou uma pista'),
+  ('GENEROSIDADE',   'GENEROSO_2',    2,  1,  60,  45, 'PASSAGEM_LIVRE|FOLEGO_EXTRA',     'Uma passagem, ou mais fôlego'),
+  ('GENEROSIDADE',   'AVARO_1',       1, -1, -15,  -8, 'BOLSO_FURADO',                    'O próximo ganho vem pela metade'),
+  ('GENEROSIDADE',   'AVARO_2',       2, -1, -40, -30, 'PORTA_EM_DUPLA|BOLSO_FURADO',     'Porta que exige outra pessoa, ou um ganho perdido'),
+  ('CONFIABILIDADE', 'CONFIAVEL_1',   1,  1,  25,  15, 'ECO',                             'Uma pista anônima'),
+  ('CONFIABILIDADE', 'CONFIAVEL_2',   2,  1,  60,  45, 'ECO|PASSAGEM_LIVRE',              'Uma pista, ou uma passagem'),
+  ('CONFIABILIDADE', 'INCONFIAVEL_1', 1, -1, -15,  -8, 'LUZ_FRIA',                        'O ambiente esfria para o jogador'),
+  ('CONFIABILIDADE', 'INCONFIAVEL_2', 2, -1, -40, -30, 'PORTA_EM_DUPLA',                  'A próxima porta não abre sozinha')
+ON CONFLICT (codigo) DO NOTHING;
+
+-- Efeitos de CARGA que o jogador ainda não gastou. Ligados ao JOGADOR
+-- (regra 7: o destino atravessa a morte), nunca à sessão.
+CREATE TABLE IF NOT EXISTS jogador_efeito (
+  jogador_id     BIGINT      NOT NULL REFERENCES jogador(id) ON DELETE CASCADE,
+  efeito_codigo  VARCHAR(40) NOT NULL,
+  cargas         INT         NOT NULL DEFAULT 0 CHECK (cargas >= 0),
+  dt             TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT pk_jogador_efeito PRIMARY KEY (jogador_id, efeito_codigo)
+);
+
+INSERT INTO parametro (escopo, escopo_id, chave, valor) VALUES
+  ('global', NULL, 'destino_atraso_min_seg',   20),   -- a consequência chega entre min e max segundos depois
+  ('global', NULL, 'destino_atraso_max_seg',  150),
+  ('global', NULL, 'efeito_folego_extra',      15),   -- % devolvido pelo FOLEGO_EXTRA
+  ('global', NULL, 'custo_segurar_porta',       3),   -- % de quem segura a porta para outro
+  ('global', NULL, 'custo_forcar_porta',       15),   -- % para forçar sozinho a porta trancada
+  ('global', NULL, 'porta_espera_forcar_seg',  60),   -- com outros por perto, só força depois de esperar isto
+  ('global', NULL, 'frase_recibo_seg',        300)    -- frase do mural que entra no recibo: dita até N s antes do ato
+ON CONFLICT (escopo, COALESCE(escopo_id, 0), chave) DO NOTHING;
+
+
+-- =====================================================================
+--  9. FÔLEGO — a energia da conta atravessa os jogos e recarrega devagar
+--  (passo 2). Escassez diária: quem gastou hoje volta amanhã.
+--  A energia da partida nasce do fôlego e volta para ele ao fim.
+--  Anônimo não tem fôlego: entra sempre com `energia_inicial`.
+-- =====================================================================
+
+ALTER TABLE jogador ADD COLUMN IF NOT EXISTS dt_energia TIMESTAMPTZ NOT NULL DEFAULT now();
+
+-- Piso de entrada como EMPRÉSTIMO: com pouco fôlego, a partida nasce com o
+-- piso (dá para jogar um pouco), mas o que faltava é descontado ao devolver.
+ALTER TABLE partida_jogador ADD COLUMN IF NOT EXISTS emprestimo NUMERIC NOT NULL DEFAULT 0;
+
+INSERT INTO parametro (escopo, escopo_id, chave, valor) VALUES
+  ('global', NULL, 'folego_recarga_hora', 10),   -- % de fôlego que volta por hora fora de jogo (100% em ~10h)
+  ('global', NULL, 'folego_piso_entrada', 25)    -- partida nasce com pelo menos isto (emprestado)
+ON CONFLICT (escopo, COALESCE(escopo_id, 0), chave) DO NOTHING;
+
+-- Fôlego agora = guardado + recarga desde a última gravação, até 100.
+CREATE OR REPLACE FUNCTION folego_atual(p_jogador_id BIGINT)
+RETURNS NUMERIC LANGUAGE sql STABLE AS $$
+  SELECT LEAST(100, GREATEST(0, j.energia
+           + COALESCE(param('folego_recarga_hora', NULL, NULL), 0)
+             * EXTRACT(EPOCH FROM now() - j.dt_energia) / 3600.0))
+    FROM jogador j WHERE j.id = p_jogador_id;
+$$;
+
+-- Soma (ou tira) do fôlego, fixando a recarga até agora. Devolve o novo valor.
+CREATE OR REPLACE FUNCTION ajustar_folego(p_jogador_id BIGINT, p_delta NUMERIC)
+RETURNS NUMERIC LANGUAGE sql AS $$
+  UPDATE jogador SET energia = LEAST(100, GREATEST(0, folego_atual(id) + p_delta)), dt_energia = now()
+   WHERE id = p_jogador_id AND anonimo = 'N'
+  RETURNING energia;
+$$;
+
+
+-- =====================================================================
+--  10. A PRAÇA — cada jogo devolve um recurso; guardar ou dar à obra
+--  (passos 3 e 4). A Praça é UMA, compartilhada por todas as salas: quem
+--  joga sozinho também empurra a obra que todos veem.
+--  Custos, desbloqueios e preços da loja vivem em tabela (regra 4).
+-- =====================================================================
+
+CREATE TABLE IF NOT EXISTS recurso (
+  codigo     VARCHAR(20)  PRIMARY KEY,
+  nome       VARCHAR(40)  NOT NULL,
+  plural     VARCHAR(40)  NOT NULL,
+  icone      VARCHAR(8)   NOT NULL,
+  descricao  VARCHAR(200)
+);
+INSERT INTO recurso (codigo, nome, plural, icone, descricao) VALUES
+  ('chave',      'chave',      'chaves',      '🔑', 'vem dos enigmas — a mente'),
+  ('faisca',     'faísca',     'faíscas',     '🔥', 'vem dos jogos de reflexo'),
+  ('material',   'material',   'materiais',   '🧱', 'vem do Mundo — a coleta'),
+  ('engrenagem', 'engrenagem', 'engrenagens', '⚙️', 'vem das máquinas')
+ON CONFLICT (codigo) DO NOTHING;
+
+-- O que cada porta devolve ao ser resolvida (dado, não código).
+ALTER TABLE enigma ADD COLUMN IF NOT EXISTS recurso VARCHAR(20) REFERENCES recurso(codigo);
+UPDATE enigma SET recurso = 'chave'      WHERE recurso IS NULL AND tipo IN ('texto', 'html', 'aritmetica');
+UPDATE enigma SET recurso = 'material'   WHERE recurso IS NULL AND tipo = 'mundo';
+UPDATE enigma SET recurso = 'engrenagem' WHERE recurso IS NULL AND tipo = 'jogo' AND arquivo = 'enigma-105.html';
+UPDATE enigma SET recurso = 'faisca'     WHERE recurso IS NULL AND tipo = 'jogo';
+
+-- O que o jogador guardou para si (atravessa as salas; anônimo perde ao sair).
+CREATE TABLE IF NOT EXISTS jogador_recurso (
+  jogador_id  BIGINT      NOT NULL REFERENCES jogador(id) ON DELETE CASCADE,
+  recurso     VARCHAR(20) NOT NULL REFERENCES recurso(codigo),
+  qtd         INT         NOT NULL DEFAULT 0 CHECK (qtd >= 0),
+  CONSTRAINT pk_jogador_recurso PRIMARY KEY (jogador_id, recurso)
+);
+
+-- Um ganho "na mão": nasceu ao resolver uma porta e espera a escolha.
+-- destino: NULL (pendente) | 'guardou' | 'obra' | 'escapou' (bolso furado zerou)
+CREATE TABLE IF NOT EXISTS ganho (
+  id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  jogador_id  BIGINT      NOT NULL REFERENCES jogador(id) ON DELETE CASCADE,
+  sessao_id   BIGINT      REFERENCES sessao(id) ON DELETE SET NULL,
+  enigma_id   BIGINT      REFERENCES enigma(id) ON DELETE SET NULL,
+  porta       INT,
+  recurso     VARCHAR(20) NOT NULL REFERENCES recurso(codigo),
+  qtd         INT         NOT NULL CHECK (qtd >= 0),
+  furado      BOOLEAN     NOT NULL DEFAULT false,      -- veio pela metade (BOLSO_FURADO)
+  destino     VARCHAR(10) CHECK (destino IN ('guardou', 'obra', 'escapou')),
+  obra_id     BIGINT,
+  dt          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  dt_destino  TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS ix_ganho_pendente ON ganho (jogador_id) WHERE destino IS NULL;
+-- um ganho por porta resolvida (idempotente: retry/duplo clique não duplica)
+CREATE UNIQUE INDEX IF NOT EXISTS uk_ganho_porta ON ganho (sessao_id, jogador_id, porta) WHERE sessao_id IS NOT NULL AND porta IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS praca (
+  codigo  VARCHAR(20) PRIMARY KEY,
+  nome    VARCHAR(80) NOT NULL
+);
+INSERT INTO praca (codigo, nome) VALUES ('CENTRAL', 'A Praça') ON CONFLICT (codigo) DO NOTHING;
+
+-- Obras: uma por vez (a de menor ordem ainda não concluída). `custo` =
+-- quanto de cada recurso falta juntar. `desbloqueio` é DADO interpretado
+-- pelo servidor:  'PARAM:<chave>:<valor>'  ou  'ATIVAR:<enigma.origem>'.
+CREATE TABLE IF NOT EXISTS obra (
+  id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  praca         VARCHAR(20)  NOT NULL REFERENCES praca(codigo),
+  codigo        VARCHAR(30)  NOT NULL UNIQUE,
+  ordem         INT          NOT NULL,
+  nome          VARCHAR(80)  NOT NULL,
+  descricao     VARCHAR(300) NOT NULL,
+  custo         JSONB        NOT NULL,
+  desbloqueio   VARCHAR(120),
+  dt_concluida  TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS obra_contribuicao (
+  id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  obra_id     BIGINT      NOT NULL REFERENCES obra(id),
+  jogador_id  BIGINT      REFERENCES jogador(id) ON DELETE SET NULL,
+  apelido     VARCHAR(64) NOT NULL,             -- o nome fica na obra mesmo se a conta sumir
+  sessao_id   BIGINT      REFERENCES sessao(id) ON DELETE SET NULL,
+  recurso     VARCHAR(20) NOT NULL REFERENCES recurso(codigo),
+  qtd         INT         NOT NULL CHECK (qtd > 0),
+  dt          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ix_obra_contrib ON obra_contribuicao (obra_id, recurso);
+
+INSERT INTO obra (praca, codigo, ordem, nome, descricao, custo, desbloqueio) VALUES
+  ('CENTRAL', 'FONTE',      1, 'A Fonte',
+   'A água volta a correr na Praça: cada enigma resolvido devolve um pouco mais de energia, para todos.',
+   '{"chave": 8, "faisca": 4, "material": 4}', 'PARAM:bonus_enigma:4'),
+  ('CENTRAL', 'PISTA',      2, 'A Pista',
+   'Uma pista de corrida em volta da Praça. Abre o revezamento: um jogo em que a equipe soma os pontos de cada um.',
+   '{"chave": 10, "faisca": 8, "material": 6, "engrenagem": 2}', 'ATIVAR:revezamento:1'),
+  ('CENTRAL', 'TORRE',      3, 'A Torre do Sino',
+   'Do alto da torre se vê o que vem. No Mundo, o sino passa a avisar antes de cada catástrofe.',
+   '{"chave": 12, "faisca": 8, "material": 12, "engrenagem": 4}', 'PARAM:catastrofe_aviso_seg:12'),
+  ('CENTRAL', 'BIBLIOTECA', 4, 'A Biblioteca',
+   'Onde os recados ficam guardados. Cada porta passa a mostrar mais recados de quem passou antes.',
+   '{"chave": 20, "faisca": 6, "engrenagem": 6}', 'PARAM:recado_max_visiveis:6')
+ON CONFLICT (codigo) DO NOTHING;
+
+-- Usos pessoais do que se guardou. `efeito` é dado interpretado pelo servidor:
+--   'CARGA:<efeito>'  dá uma carga (PASSAGEM_LIVRE, ECO, PROVISAO)
+--   'FOLEGO:<n>'      devolve n de energia (na partida viva, ou no fôlego da conta)
+CREATE TABLE IF NOT EXISTS loja_item (
+  codigo     VARCHAR(30)  PRIMARY KEY,
+  nome       VARCHAR(60)  NOT NULL,
+  descricao  VARCHAR(200) NOT NULL,
+  custo      JSONB        NOT NULL,
+  efeito     VARCHAR(60)  NOT NULL,
+  ordem      INT          NOT NULL DEFAULT 0,
+  ativo      CHAR(1)      NOT NULL DEFAULT 'S' CHECK (ativo IN ('S','N'))
+);
+INSERT INTO loja_item (codigo, nome, descricao, custo, efeito, ordem) VALUES
+  ('ATRAVESSAR', 'Atravessar uma porta', 'Uma passagem livre: atravesse uma porta comum sem o enigma.', '{"chave": 3}',  'CARGA:PASSAGEM_LIVRE', 1),
+  ('FOLEGO',     'Recuperar fôlego',      'Devolve 10% de energia agora.',                               '{"faisca": 2}', 'FOLEGO:10',            2),
+  ('ECO',        'Comprar um eco',        'Uma pista de um enigma, quando você quiser.',                 '{"chave": 1, "engrenagem": 1}', 'CARGA:ECO', 3),
+  ('PROVISAO',   'Provisão para o Mundo', 'Entre no próximo Mundo já com 3 comidas.',                    '{"material": 2}', 'CARGA:PROVISAO',     4)
+ON CONFLICT (codigo) DO NOTHING;
+
+INSERT INTO parametro (escopo, escopo_id, chave, valor) VALUES
+  ('global', NULL, 'recurso_qtd',       1),   -- quanto de recurso uma porta devolve (enigma pode sobrepor)
+  ('global', NULL, 'recurso_mundo_div', 10),  -- no Mundo: 1 material a cada N pontos levados
+  ('global', NULL, 'recado_max_visiveis', 3)  -- recados visíveis por porta (passo 5)
+ON CONFLICT (escopo, COALESCE(escopo_id, 0), chave) DO NOTHING;
+
+INSERT INTO tipo_evento (codigo, descricao) VALUES
+  ('CONTRIBUIU_OBRA', 'Deu um recurso seu à obra da Praça'),
+  ('GUARDOU_RECURSO', 'Guardou para si um recurso que podia ir para a obra'),
+  ('COMPROU',         'Gastou recursos guardados num uso pessoal')
+ON CONFLICT (codigo) DO NOTHING;
+
+INSERT INTO regra_destino (codigo, eixo, tipo_evento, peso, janela_seg,
+                           max_ocorrencias, exige_alvo_distinto, probabilidade) VALUES
+  ('CONTRIBUIR_OBRA', 'GENEROSIDADE', 'CONTRIBUIU_OBRA',  3, 1800, 6, 'N', 1),
+  ('GUARDAR_RECURSO', 'GENEROSIDADE', 'GUARDOU_RECURSO', -1, 1800, 5, 'N', 0.4)
+ON CONFLICT (codigo) DO NOTHING;
+
+
+-- =====================================================================
+--  11. RECADOS NAS PORTAS e DESAFIO DO DIA (passo 5) — o solo que ainda
+--  é social. Quem passou por uma porta pode deixar um recado para quem
+--  vier depois — de qualquer sala, em qualquer dia. Quem lê marca se o
+--  recado ajudou ou enganou; isso volta para o destino de quem escreveu.
+-- =====================================================================
+
+CREATE TABLE IF NOT EXISTS recado (
+  id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  enigma_id   BIGINT       NOT NULL REFERENCES enigma(id) ON DELETE CASCADE,
+  jogador_id  BIGINT       REFERENCES jogador(id) ON DELETE SET NULL,
+  apelido     VARCHAR(64)  NOT NULL,
+  texto       VARCHAR(200) NOT NULL,
+  sessao_id   BIGINT       REFERENCES sessao(id) ON DELETE SET NULL,
+  ajudou      INT          NOT NULL DEFAULT 0,
+  enganou     INT          NOT NULL DEFAULT 0,
+  oculto      BOOLEAN      NOT NULL DEFAULT false,   -- enganou demais: some
+  dt          TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+-- um recado por pessoa por porta (anônimo: o id some, o recado fica)
+CREATE UNIQUE INDEX IF NOT EXISTS uk_recado_autor ON recado (enigma_id, jogador_id) WHERE jogador_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_recado_enigma ON recado (enigma_id) WHERE NOT oculto;
+
+CREATE TABLE IF NOT EXISTS recado_voto (
+  recado_id   BIGINT      NOT NULL REFERENCES recado(id) ON DELETE CASCADE,
+  jogador_id  BIGINT      NOT NULL REFERENCES jogador(id) ON DELETE CASCADE,
+  voto        SMALLINT    NOT NULL CHECK (voto IN (1, -1)),
+  dt          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT pk_recado_voto PRIMARY KEY (recado_id, jogador_id)
+);
+
+-- O desafio do dia: um enigma de texto, o MESMO para todos, fixado no
+-- primeiro pedido do dia (mudar o catálogo depois não troca o de hoje).
+CREATE TABLE IF NOT EXISTS desafio_dia (
+  dia        DATE    PRIMARY KEY,
+  enigma_id  BIGINT  NOT NULL REFERENCES enigma(id)
+);
+CREATE TABLE IF NOT EXISTS desafio_tentativa (
+  dia          DATE         NOT NULL REFERENCES desafio_dia(dia),
+  jogador_id   BIGINT       NOT NULL REFERENCES jogador(id) ON DELETE CASCADE,
+  tentativas   INT          NOT NULL DEFAULT 0,
+  dt_acerto    TIMESTAMPTZ,
+  CONSTRAINT pk_desafio_tentativa PRIMARY KEY (dia, jogador_id)
+);
+
+INSERT INTO parametro (escopo, escopo_id, chave, valor) VALUES
+  ('global', NULL, 'recado_ocultar_enganou', 3),  -- some quando "enganou" chega aqui e passa de "ajudou"
+  ('global', NULL, 'desafio_max_tentativas', 5),  -- tentativas por dia no desafio do dia
+  ('global', NULL, 'desafio_recompensa',     1)   -- chaves "na mão" para quem acerta
+ON CONFLICT (escopo, COALESCE(escopo_id, 0), chave) DO NOTHING;
+
+INSERT INTO tipo_evento (codigo, descricao) VALUES
+  ('DEIXOU_RECADO',  'Deixou um recado numa porta para quem vier depois'),
+  ('RECADO_AJUDOU',  'Um recado deixado numa porta ajudou alguém (ator = quem escreveu)'),
+  ('RECADO_ENGANOU', 'Um recado deixado numa porta enganou alguém (ator = quem escreveu)'),
+  ('RESOLVEU_DESAFIO_DIA', 'Resolveu o desafio do dia')
+ON CONFLICT (codigo) DO NOTHING;
+
+INSERT INTO regra_destino (codigo, eixo, tipo_evento, peso, janela_seg,
+                           max_ocorrencias, exige_alvo_distinto, probabilidade) VALUES
+  ('RECADO_UTIL',     'SOLIDARIEDADE',  'RECADO_AJUDOU',   4, 3600, 5, 'S', 1),
+  ('RECADO_ENGANOSO', 'CONFIABILIDADE', 'RECADO_ENGANOU', -6, 3600, 5, 'N', 1)
+ON CONFLICT (codigo) DO NOTHING;
+
+
+-- =====================================================================
+--  12. REVEZAMENTO (passo 6) — um arcade em que a EQUIPE soma pontos.
+--  Um por vez com o bastão; cada volta custa energia de quem corre.
+--  Bateu a meta (enigma.resposta): a porta abre para TODOS da sala —
+--  inclusive para quem não correu. Quem correu leva o recurso.
+--  Nasce desligado: abre quando a obra "A Pista" fica pronta.
+-- =====================================================================
+
+CREATE TABLE IF NOT EXISTS revezamento (
+  sessao_id     BIGINT      NOT NULL REFERENCES sessao(id) ON DELETE CASCADE,
+  ordem         INT         NOT NULL,
+  total         INT         NOT NULL DEFAULT 0,
+  dt_concluido  TIMESTAMPTZ,
+  CONSTRAINT pk_revezamento PRIMARY KEY (sessao_id, ordem)
+);
+
+CREATE TABLE IF NOT EXISTS revezamento_volta (
+  id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  sessao_id   BIGINT      NOT NULL REFERENCES sessao(id) ON DELETE CASCADE,
+  ordem       INT         NOT NULL,
+  jogador_id  BIGINT      REFERENCES jogador(id) ON DELETE SET NULL,
+  apelido     VARCHAR(64) NOT NULL,
+  pontos      INT         NOT NULL CHECK (pontos >= 0),
+  dt          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ix_revez_volta ON revezamento_volta (sessao_id, ordem);
+
+INSERT INTO enigma (origem, tipo, nivel, ordem, pergunta, resposta, arquivo, recurso, ativo)
+VALUES ('revezamento:1', 'revezamento', 'Equipe', 2,
+        'Revezamento da Cobrinha: um de cada vez com o bastão; a equipe soma os pontos de todos.',
+        '300', 'enigma-103.html', 'faisca', 'N')
+ON CONFLICT (origem) DO NOTHING;
+
+INSERT INTO parametro (escopo, escopo_id, chave, valor) VALUES
+  ('global', NULL, 'revezamento_custo_volta', 5),    -- % de energia de quem pega o bastão
+  ('global', NULL, 'revezamento_teto_volta', 250),   -- teto de pontos de uma volta (o jogo roda no navegador)
+  ('global', NULL, 'revezamento_bastao_seg', 240)    -- quem segura o bastão mais que isto, perde
+ON CONFLICT (escopo, COALESCE(escopo_id, 0), chave) DO NOTHING;
+
+INSERT INTO tipo_evento (codigo, descricao) VALUES
+  ('CARREGOU_EQUIPE', 'Correu no revezamento e a equipe passou')
+ON CONFLICT (codigo) DO NOTHING;
+INSERT INTO regra_destino (codigo, eixo, tipo_evento, peso, janela_seg,
+                           max_ocorrencias, exige_alvo_distinto, probabilidade) VALUES
+  ('CARREGAR_EQUIPE', 'SOLIDARIEDADE', 'CARREGOU_EQUIPE', 5, 3600, 3, 'N', 1)
+ON CONFLICT (codigo) DO NOTHING;
+
+
+-- =====================================================================
+--  13. CATÁSTROFES e TEMPORADAS (passo 7) — o mundo produz separação.
+--  Catástrofe: terremoto (todos), vírus (vários), doença (um). O alvo é
+--  em parte SORTEADO e em parte DESTINADO (pelo saldo de destino); o
+--  jogador nunca sabe qual dos dois foi. O dado é gravado no evento.
+--  Temporada: por alguns dias, todas as salas jogam o MESMO mapa do Mundo;
+--  quem deixa itens no legado ajuda a primeira equipe que abrir um mundo
+--  depois — e é lembrado na Praça quando a temporada vira.
+-- =====================================================================
+
+CREATE TABLE IF NOT EXISTS mundo_temporada (
+  id       BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  numero   INT          NOT NULL UNIQUE,
+  semente  VARCHAR(40)  NOT NULL,
+  inicio   TIMESTAMPTZ  NOT NULL DEFAULT now(),
+  fim      TIMESTAMPTZ  NOT NULL,
+  legado   JSONB        NOT NULL DEFAULT '{}'::jsonb   -- itens esperando a próxima equipe
+);
+
+CREATE TABLE IF NOT EXISTS mundo_legado_doacao (
+  id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  temporada_id  BIGINT      NOT NULL REFERENCES mundo_temporada(id),
+  jogador_id    BIGINT      REFERENCES jogador(id) ON DELETE SET NULL,
+  apelido       VARCHAR(64) NOT NULL,
+  sessao_id     BIGINT      REFERENCES sessao(id) ON DELETE SET NULL,
+  item          VARCHAR(20) NOT NULL,
+  qtd           INT         NOT NULL CHECK (qtd > 0),
+  dt            TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ix_legado_temp ON mundo_legado_doacao (temporada_id);
+
+-- Quem recebeu o legado (para o aviso "fulano deixou isto para vocês").
+CREATE TABLE IF NOT EXISTS mundo_legado_entrega (
+  id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  temporada_id  BIGINT      NOT NULL REFERENCES mundo_temporada(id),
+  sessao_id     BIGINT      REFERENCES sessao(id) ON DELETE SET NULL,
+  ordem         INT,
+  itens         JSONB       NOT NULL,
+  dt            TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+INSERT INTO parametro (escopo, escopo_id, chave, valor) VALUES
+  ('global', NULL, 'temporada_dias',              7),    -- quanto dura uma temporada do Mundo
+  ('global', NULL, 'mundo_legado_max_pct',       50),    -- legado enche no máximo isto % da meta do baú
+  ('global', NULL, 'mundo_catastrofe_seg',       60),    -- a cada N s de mundo ativo, uma catástrofe pode vir
+  ('global', NULL, 'mundo_catastrofe_prob',     0.7),    -- chance de vir
+  ('global', NULL, 'catastrofe_peso_destino',   0.5),    -- chance de o alvo ser escolhido pelo destino (senão, acaso)
+  ('global', NULL, 'catastrofe_aviso_seg',        0),    -- sino: avisa N s antes (a Torre liga isto)
+  ('global', NULL, 'mundo_virus_seg',            45),    -- vírus: quanto dura sem cuidado
+  ('global', NULL, 'mundo_doenca_seg',           90),    -- doença: quanto dura sem cuidado
+  ('global', NULL, 'sala_doenca_seg',           300),    -- nas salas: a cada N s, alguém pode adoecer
+  ('global', NULL, 'sala_doenca_prob',          0.5),
+  ('global', NULL, 'sala_doenca_duracao_seg',   180),
+  ('global', NULL, 'sala_doenca_decaimento',      2)     -- % por minuto A MAIS enquanto doente
+ON CONFLICT (escopo, COALESCE(escopo_id, 0), chave) DO NOTHING;
+
+INSERT INTO tipo_evento (codigo, descricao) VALUES
+  ('SOFREU_CATASTROFE', 'Foi alvo de uma catástrofe (o dado e o modo ficam no contexto)'),
+  ('CUIDOU_DOENTE',     'Cuidou de quem adoeceu'),
+  ('DEIXOU_LEGADO',     'Deixou itens do Mundo para a próxima equipe da temporada')
+ON CONFLICT (codigo) DO NOTHING;
+INSERT INTO regra_destino (codigo, eixo, tipo_evento, peso, janela_seg,
+                           max_ocorrencias, exige_alvo_distinto, probabilidade) VALUES
+  ('CUIDAR_DOENTE',  'SOLIDARIEDADE', 'CUIDOU_DOENTE', 7, 1800, 4, 'S', 1),
+  ('DEIXAR_LEGADO',  'GENEROSIDADE',  'DEIXOU_LEGADO', 4, 3600, 4, 'N', 1)
+ON CONFLICT (codigo) DO NOTHING;
+
+INSERT INTO parametro (escopo, escopo_id, chave, valor) VALUES
+  ('global', NULL, 'provisao_comida', 3)   -- comidas da "Provisão para o Mundo" (loja)
+ON CONFLICT (escopo, COALESCE(escopo_id, 0), chave) DO NOTHING;

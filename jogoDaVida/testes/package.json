@@ -1,0 +1,15 @@
+{
+  "name": "jogodavida-testes",
+  "private": true,
+  "type": "module",
+  "description": "Testes de ponta a ponta do protótipo (Socket.IO + banco + navegador). Separado do servidor: não entra na imagem.",
+  "scripts": {
+    "test": "node todos.mjs",
+    "ui": "node ui_completo.mjs capturas"
+  },
+  "devDependencies": {
+    "pg": "^8.11.5",
+    "playwright": "^1.50.0",
+    "socket.io-client": "^4.7.5"
+  }
+}

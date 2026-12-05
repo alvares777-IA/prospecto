@@ -63,8 +63,23 @@ lento de iterar não é.
 
 ### Estado atual
 
-Fatia vertical: 2 salas, 4 jogadores, **1** regra de destino. Nada de
-eras, guerras, facções, renascimento ou viagem no tempo ainda.
+A fatia vertical cresceu (ver `docs/proposta_jogabilidade.md` e
+`docs/manual_do_jogo.md`):
+
+- Salas com código, sequência de portas (enigmas de texto/interativos,
+  arcades, fases coletivas, o Mundo, revezamento) ou modo livre.
+- **Motor de destino ligado de ponta a ponta:** atos das portas, do Mundo,
+  da Praça e dos recados vão para o ledger; três eixos com limiares para
+  cima e para baixo; o `outbox.js` entrega a consequência e o **recibo**
+  só para quem agiu (efeitos: luz quente/fria, passagem livre, eco, fôlego
+  extra, porta em dupla, bolso furado).
+- **Fôlego:** a energia da conta atravessa os jogos e recarrega com as horas.
+- **A Praça** (uma para todas as salas): recurso por porta, guardar × dar à
+  obra, obras que desbloqueiam coisas, loja de usos pessoais.
+- **Recados nas portas** entre salas, **desafio do dia**, **revezamento**,
+  **catástrofes** (Mundo e salas) e **temporadas** do Mundo com legado.
+
+Ainda não: eras, guerras, facções, renascimento, viagem no tempo, voz.
 
 ---
 
@@ -127,18 +142,30 @@ Diretrizes que valem como restrição técnica:
 
 ```
 server/
-  index.js          # Express + Socket.IO, ponto de entrada
+  index.js          # Express + Socket.IO, ponto de entrada; orquestra os módulos
   db.js             # pool pg (conexão) + ping
-  persistencia.js   # gravação: jogador, sessao, presenca; chama as funções do banco
+  persistencia.js   # gravação: jogador, sessao, presenca; fôlego para o /eu
   sala.js           # estado vivo de cada sala (em memória)
-  verbos.js         # o que se pode fazer e o que cada coisa significa
-  outbox.js         # consome `consequencia` e entrega ao socket certo
+  jogo.js           # portas, energia/fôlego, ajuda, doação, passagem, eco
+  destino.js        # ato -> registrar_evento (retry, uid); frases do mural; aura, cargas, recibo
+  outbox.js         # consome `consequencia` e entrega ao socket certo (com o recibo)
+  praca.js          # recurso por porta, guardar x obra, obras, loja
+  comunidade.js     # recados nas portas, desafio do dia
+  revezamento.js    # porta de equipe: bastão, voltas, meta da sala
+  temporada.js      # temporadas do Mundo, legado, saldo p/ alvo de catástrofe
+  mundo.js          # o Mundo (tempo real): blocos, fome, baú, socorro, catástrofes
+  auth.js, admin.js # login; /admin (tabelas de apoio + ferramentas de teste)
 public/
   index.html
-  app.js            # DOM, eventos, render
+  app.js            # DOM, eventos, render (salas, portas, fases)
+  destino.js        # recibo, aura, cargas, porta trancada
+  praca.js          # na mão, obra, loja, temporada
+  comunidade.js     # recados nas portas, desafio do dia
+  revez.js          # revezamento
+  mundo.js          # canvas do Mundo
   estilo.css
 db/
-  schema_pg.sql     # esquema + motor de destino (funções PL/pgSQL)
+  schema_pg.sql     # esquema + motor de destino (funções PL/pgSQL); idempotente
 docs/
   game_design_document.md
   design_principios.md
@@ -163,6 +190,13 @@ Não há API REST intermediária.
 | `registrar_evento(uid, sessao, tipo, ator, alvo, valor, contexto, dt)` | Único caminho de escrita de gameplay. Idempotente por `uid`. Devolve o `evento_id`. |
 | `consumir_consequencias(sessao_id)` | Devolve as pendentes da sessão E marca como entregues (não é leitura pura). |
 | `reconstruir_saldo(jogador_id)` | Recalcula `destino_saldo` a partir do ledger. |
+| `folego_atual(jogador_id)` / `ajustar_folego(jogador_id, delta)` | Fôlego da conta com a recarga até agora. |
+
+`consumir_consequencias` só devolve o que já chegou ao seu momento
+(`dt_elegivel`); cada consequência visível traz o `evento_id` que a
+causou — o recibo é reconstruído dele (`server/destino.js`). Escritas de
+gameplay passam por `destino.registrar()`, que gera o UID uma vez e repete
+até gravar. Anônimo nunca entra no ledger (é apagado ao sair).
 
 Abrir/fechar sessão e gravar presença são feitos com `INSERT`/`UPDATE`
 diretos em `server/persistencia.js`.

@@ -63,10 +63,12 @@ export function montarAuth(app) {
     app.get('/eu', async (req, res) => {
         if (req.session.jogadorId) {
             // retomar: a sala onde ele estava (o cliente entra direto, sem perguntar nada)
-            let retomar = null;
+            let retomar = null, folego = null;
             try { retomar = await persistencia.resumoRetomada(req.session.jogadorId); }
             catch (err) { console.warn('[auth] retomada indisponível:', err.message); }
-            res.json({ logado: true, apelido: req.session.apelido, googleAtivo, retomar });
+            try { folego = await persistencia.folegoDe(req.session.jogadorId); }
+            catch (err) { console.warn('[auth] fôlego indisponível:', err.message); }
+            res.json({ logado: true, apelido: req.session.apelido, googleAtivo, retomar, folego });
         } else {
             res.json({ logado: false, googleAtivo });
         }

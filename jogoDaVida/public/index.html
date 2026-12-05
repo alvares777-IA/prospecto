@@ -16,6 +16,10 @@
       <p class="text-secondary small mb-4">Era: <span id="rotulo-era">…</span></p>
 
       <div id="aviso-oauth" class="alert alert-warning py-2 d-none" role="alert"></div>
+      <p class="text-secondary small mb-3" id="aviso-memoria">
+        O jogo lembra do que você faz com os outros — e do que você escreve no mural.
+        Quando algo mudar por causa disso, só você verá o porquê, às vezes com as suas próprias palavras.
+      </p>
       <div id="aviso-retomando" class="alert alert-info py-2 d-none" role="status">Voltando para a sua sala…</div>
 
       <!-- não logado: escolha do modo -->
@@ -72,7 +76,12 @@
 
     <!-- 2. CRIAR OU ENTRAR NUMA SALA -->
     <section id="tela-sala-escolha" class="d-none">
-      <h1 class="h4 mb-3">Onde você quer jogar?</h1>
+      <h1 class="h4 mb-2">Onde você quer jogar?</h1>
+      <div id="folego-info" class="folego-info mb-3 d-none">
+        <span class="text-secondary small">seu fôlego</span>
+        <div class="progress" style="height:8px"><div id="folego-barra" class="progress-bar bg-success"></div></div>
+        <span id="folego-texto" class="small"></span>
+      </div>
 
       <div class="fase-portas mb-2">
         <button id="btn-criar" class="hall-porta hall-porta-criar" type="button" title="Criar uma sala nova">
@@ -102,6 +111,22 @@
       </div>
 
       <div id="erro-sala" class="alert alert-danger py-2 mt-3 d-none" role="alert"></div>
+
+      <div id="desafio" class="painel mt-4 d-none">
+        <div class="painel-titulo">Desafio do dia <span id="desafio-nivel" class="text-secondary"></span></div>
+        <p id="desafio-pergunta" class="mb-2"></p>
+        <div id="desafio-form" class="d-flex gap-2 mb-1">
+          <input id="desafio-resposta" class="form-control form-control-sm" style="max-width:220px" autocomplete="off" placeholder="sua resposta">
+          <button id="desafio-enviar" class="btn btn-sm btn-outline-light" type="button">Responder</button>
+        </div>
+        <div id="desafio-status" class="small mb-2"></div>
+        <div id="desafio-ranking"></div>
+      </div>
+
+      <div id="praca-escolha" class="painel mt-4 d-none">
+        <div class="painel-titulo">A Praça — o que todos estão construindo</div>
+        <div id="praca-escolha-obra"></div>
+      </div>
     </section>
 
     <!-- 3. DENTRO DA SALA -->
@@ -135,6 +160,7 @@
         <div class="d-flex justify-content-between align-items-center mb-1">
           <div class="painel-titulo mb-0">Jogo</div>
           <div class="small">
+            <span id="destino-cargas" class="me-2 d-none" title="o que o destino te deu e você ainda não usou"></span>
             <span class="text-secondary">tempo</span> <span id="jogo-relogio">0:00</span>
             <span class="text-secondary ms-3">energia</span> <span id="jogo-energia-num">100%</span>
           </div>
@@ -157,6 +183,11 @@
               </button>
               <button id="hall-pedir-doacao" class="hall-doacao" type="button" title="Pedir doação de energia">🔋</button>
             </div>
+            <div id="hall-tranca" class="hall-tranca d-none">
+              <span id="hall-tranca-texto"></span>
+              <button id="hall-forcar" class="btn btn-sm btn-outline-warning ms-2" type="button">Forçar sozinho</button>
+              <span id="hall-tranca-aviso" class="small text-danger ms-2"></span>
+            </div>
             <div id="hall-jogadores" class="hall-chao"></div>
           </div>
           <!-- modo livre: todas as portas, rotuladas pela pergunta -->
@@ -166,6 +197,15 @@
             <span id="hall-fora" class="d-inline-flex flex-wrap gap-2"></span>
           </div>
           <p class="text-secondary small mt-2 mb-0">Clique na porta para entrar, ou aguarde os outros e deixe um recado no mural.</p>
+          <div id="recado-oferta" class="recado-oferta mt-2 d-none">
+            <div class="small mb-1">Você passou pela porta <b id="recado-oferta-porta"></b>. Quer deixar um recado para quem vier depois — de qualquer sala? (uma pista, não a resposta)</div>
+            <div class="d-flex gap-2">
+              <input id="recado-texto" class="form-control form-control-sm" maxlength="200" autocomplete="off" placeholder="uma pista para o próximo">
+              <button id="recado-enviar" class="btn btn-sm btn-outline-light" type="button">Deixar</button>
+              <button id="recado-pular" class="btn btn-sm btn-outline-secondary" type="button">Agora não</button>
+            </div>
+            <div id="recado-aviso" class="small mt-1"></div>
+          </div>
         </div>
 
         <div id="jogo-enigma" class="d-none">
@@ -181,10 +221,13 @@
           <button id="jogo-pedir" class="btn btn-outline-warning btn-sm mb-2" type="button">Pedir ajuda (-2%)</button>
           <button id="jogo-pedir-doacao" class="btn btn-outline-info btn-sm mb-2 ms-1" type="button">Pedir doação de energia</button>
           <button id="jogo-desistir" class="btn btn-outline-danger btn-sm mb-2 ms-1" type="button">Desistir e ver a resposta (-20%)</button>
+          <button id="jogo-passagem" class="btn btn-outline-success btn-sm mb-2 ms-1 d-none" type="button">✨ Atravessar sem o enigma</button>
+          <button id="jogo-eco" class="btn btn-outline-info btn-sm mb-2 ms-1 btn-eco d-none" type="button">🔔 Ouvir o eco</button>
           <button id="jogo-sair" class="btn btn-outline-secondary btn-sm mb-2 ms-1" type="button">Sair da sala</button>
           <button class="btn btn-outline-secondary btn-sm mb-2 ms-1 btn-voltar-hall btn-rotulo-voltar" type="button">🚪 Voltar ao hall</button>
           <div id="resposta-recebida" class="alert alert-info py-2 d-none" role="alert"></div>
           <div id="jogo-aviso" class="small"></div>
+          <div id="jogo-recados" class="recados mt-2"></div>
         </div>
 
         <!-- trecho de fase (co-op): tabuleiro compartilhado -->
@@ -210,6 +253,8 @@
               <button class="btn btn-outline-secondary btn-voltar-hall" type="button">🚪 Hall</button>
             </form>
             <button id="jogo-fase-desistir" class="btn btn-outline-danger btn-sm mb-2" type="button">Desistir e ver a resposta (-20%)</button>
+            <button id="jogo-fase-eco" class="btn btn-outline-info btn-sm mb-2 ms-1 btn-eco d-none" type="button">🔔 Ouvir o eco</button>
+            <div id="jogo-fase-recados" class="recados mt-1"></div>
           </div>
 
           <div id="jogo-fase-avancar" class="d-none mt-2">
@@ -219,6 +264,23 @@
           </div>
 
           <div id="jogo-fase-aviso" class="small"></div>
+        </div>
+
+        <!-- porta REVEZAMENTO: a equipe soma os pontos (public/revez.js) -->
+        <div id="jogo-revez" class="d-none">
+          <p class="mb-1"><span id="revez-porta" class="text-secondary small"></span></p>
+          <p class="h6 mb-2">Revezamento — um de cada vez com o bastão; a equipe soma os pontos de todos</p>
+          <div class="d-flex align-items-center gap-2 mb-2">
+            <div class="progress flex-grow-1" style="height:12px;background:#1e2a45"><div id="revez-barra" class="progress-bar bg-warning" style="width:0%"></div></div>
+            <b id="revez-total"></b>
+          </div>
+          <ul id="revez-voltas" class="list-unstyled small mb-2"></ul>
+          <p id="revez-bastao" class="small mb-2"></p>
+          <button id="revez-pegar" class="btn btn-warning btn-sm mb-2" type="button">Pegar o bastão</button>
+          <button class="btn btn-outline-secondary btn-sm mb-2 ms-1 btn-voltar-hall btn-rotulo-voltar" type="button">🚪 Voltar ao hall</button>
+          <div id="revez-aviso" class="small"></div>
+          <iframe id="jogo-revez-iframe" class="d-none w-100 mt-2"
+                  style="height:540px;border:1px solid #1e2a45;border-radius:10px;background:#0f172a"></iframe>
         </div>
 
         <!-- porta MUNDO: mapa de blocos compartilhado (render em public/mundo.js) -->
@@ -262,6 +324,9 @@
               <p class="text-secondary small mb-1">Baú cheio = todos passam de porta, mesmo sem a meta pessoal. Fique perto dele para usar.</p>
               <p class="small mb-1"><b>Depositar:</b> escolha o item e <b>segure o clique no baú</b> (no mapa).</p>
               <button id="mundo-btn-sacar" class="btn btn-sm btn-outline-secondary" type="button">Sacar</button>
+              <button id="mundo-btn-legar" class="btn btn-sm btn-outline-warning ms-1" type="button"
+                      title="Deixa o item escolhido para a próxima equipe que abrir um Mundo nesta temporada — ele sai do seu inventário">Deixar para a próxima equipe</button>
+              <p class="text-secondary small mt-1 mb-1">Botão direito com comida, de perto, cura quem está doente ou com vírus.</p>
             </div>
             <div class="col-md-6">
               <div class="painel-titulo">Jogadores no mundo</div>
@@ -292,6 +357,23 @@
         <div id="jogo-feed" class="feed-jogo small"></div>
       </div>
 
+      <!-- A PRAÇA: ganhos na mão, obra coletiva, recursos guardados, loja -->
+      <div id="praca-painel" class="painel mb-3 d-none">
+        <div id="praca-festa" class="alert alert-success py-2 d-none"></div>
+        <div id="praca-mao-box" class="praca-mao mb-3 d-none">
+          <div class="painel-titulo">Na mão — o que você ganhou e ainda não decidiu</div>
+          <div id="praca-mao"></div>
+        </div>
+        <div class="painel-titulo">A Praça</div>
+        <div id="praca-obra" class="mb-2"></div>
+        <details class="small">
+          <summary>Seus recursos: <span id="praca-meus"></span></summary>
+          <div class="mt-2">Usar o que guardou:</div>
+          <div id="praca-loja" class="mt-1"></div>
+        </details>
+        <div id="praca-aviso" class="small mt-1"></div>
+      </div>
+
       <p class="mb-1 mt-3">Na sala: <span id="contador-presentes">0</span></p>
       <div class="hall-sala mb-3">
         <div id="lista-presentes" class="hall-chao"></div>
@@ -313,9 +395,22 @@
 
   </main>
 
+  <!-- RECIBO do destino: só na tela de quem foi afetado -->
+  <div id="recibo" class="recibo-fundo d-none" role="dialog" aria-modal="true">
+    <div class="recibo-cartao">
+      <p class="recibo-titulo">Algo mudou.</p>
+      <div id="recibo-corpo"></div>
+      <button id="recibo-fechar" class="btn btn-sm btn-outline-light mt-3" type="button">Entendi</button>
+    </div>
+  </div>
+
   <script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
   <script src="/socket.io/socket.io.js"></script>
   <script src="/app.js"></script>
   <script src="/mundo.js"></script>
+  <script src="/destino.js"></script>
+  <script src="/praca.js"></script>
+  <script src="/comunidade.js"></script>
+  <script src="/revez.js"></script>
 </body>
 </html>

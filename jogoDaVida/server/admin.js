@@ -43,7 +43,7 @@ const TABELAS = {
         },
         colunas: [
             { c: 'origem', tipo: 'text', ro: true },
-            { c: 'tipo', tipo: 'select', opcoes: ['texto', 'html', 'jogo', 'mundo', 'aritmetica'] },
+            { c: 'tipo', tipo: 'select', opcoes: ['texto', 'html', 'jogo', 'mundo', 'aritmetica', 'revezamento'] },
             { c: 'nivel', tipo: 'text' },
             { c: 'ordem', tipo: 'number' },
             { c: 'fase', tipo: 'number' },   // nº da fase co-op (vazio = enigma solo)
@@ -51,6 +51,7 @@ const TABELAS = {
             { c: 'pergunta', tipo: 'textarea' },
             { c: 'resposta', tipo: 'text' },
             { c: 'arquivo', tipo: 'text' },
+            { c: 'recurso', tipo: 'text' },  // o que a porta devolve: chave | faisca | material | engrenagem
             { c: 'ativo', tipo: 'select', opcoes: ['S', 'N'] },
         ],
     },
@@ -100,11 +101,37 @@ const TABELAS = {
         ],
     },
     limiar: {
-        titulo: 'Limiares', pk: 'id', auto: true, ordem: 'eixo, ordem',
+        titulo: 'Limiares', pk: 'id', auto: true, ordem: 'eixo, direcao DESC, ordem',
         colunas: [
             { c: 'eixo', tipo: 'text' }, { c: 'codigo', tipo: 'text' }, { c: 'ordem', tipo: 'number' },
+            { c: 'direcao', tipo: 'select', opcoes: ['1', '-1'] },
             { c: 'pontos_entrada', tipo: 'number' }, { c: 'pontos_saida', tipo: 'number' },
             { c: 'efeito_codigo', tipo: 'text' }, { c: 'descricao', tipo: 'text' },
+        ],
+    },
+    obra: {
+        titulo: 'Obras da Praça', pk: 'id', auto: true, ordem: 'praca, ordem',
+        colunas: [
+            { c: 'praca', tipo: 'text' }, { c: 'codigo', tipo: 'text' }, { c: 'ordem', tipo: 'number' },
+            { c: 'nome', tipo: 'text' }, { c: 'descricao', tipo: 'textarea' },
+            { c: 'custo', tipo: 'text' },          // JSON: {"chave": 8, "faisca": 4}
+            { c: 'desbloqueio', tipo: 'text' },    // PARAM:<chave>:<valor> | ATIVAR:<enigma.origem>
+        ],
+    },
+    loja_item: {
+        titulo: 'Loja da Praça (usos pessoais)', pk: 'codigo', ordem: 'ordem, codigo',
+        colunas: [
+            { c: 'codigo', tipo: 'text' }, { c: 'nome', tipo: 'text' }, { c: 'descricao', tipo: 'text' },
+            { c: 'custo', tipo: 'text' },          // JSON
+            { c: 'efeito', tipo: 'text' },         // CARGA:<efeito> | FOLEGO:<n>
+            { c: 'ordem', tipo: 'number' }, { c: 'ativo', tipo: 'select', opcoes: ['S', 'N'] },
+        ],
+    },
+    recurso: {
+        titulo: 'Recursos', pk: 'codigo', ordem: 'codigo',
+        colunas: [
+            { c: 'codigo', tipo: 'text' }, { c: 'nome', tipo: 'text' }, { c: 'plural', tipo: 'text' },
+            { c: 'icone', tipo: 'text' }, { c: 'descricao', tipo: 'text' },
         ],
     },
 };
@@ -235,7 +262,7 @@ export function montarAdmin(app, hooks = {}) {
 <h1 class="h4 mb-0">Tabelas de apoio</h1><a href="/admin/sair" class="btn btn-sm btn-outline-secondary">sair</a></div>
 <ul class="list-unstyled">${links}</ul>
 <h2 class="h6 mt-4">Ferramentas de teste</h2>
-<ul class="list-unstyled"><li><a href="/admin/pular">Pular de porta numa sala em jogo</a></li></ul>`));
+<ul class="list-unstyled"><li><a href="/admin/pular">Pular de porta numa sala em jogo</a> (e provocar catástrofes)</li></ul>`));
     });
 
     // ── Pular de porta (teste) ───────────────────────────────────────
@@ -271,8 +298,14 @@ export function montarAdmin(app, hooks = {}) {
 ${portaMundo ? `<input type="hidden" name="porta" value="${portaMundo}"><button class="btn btn-sm btn-success">⛏ Ir para o Mundo (porta ${portaMundo})</button>`
         : `<input type="hidden" name="mundo" value="1"><button class="btn btn-sm btn-outline-success">⛏ Adicionar o Mundo nesta sala e ir</button>`}
 </form>`;
+                const cat = (tipo, rot) => `<form method="post" action="/admin/catastrofe" class="d-inline m-0">
+<input type="hidden" name="sessao" value="${s.id}"><input type="hidden" name="ordem" value="${portaMundo || ''}"><input type="hidden" name="tipo" value="${tipo}">
+<button class="btn btn-sm btn-outline-warning">${rot}</button></form>`;
+                const catastrofes = `<div class="mb-1 d-flex flex-wrap gap-1 align-items-center"><span class="small text-secondary">provocar agora:</span>
+${portaMundo ? cat('terremoto', 'terremoto no Mundo') + cat('virus', 'vírus no Mundo') + cat('doenca', 'doença no Mundo') : ''}
+${cat('doenca_sala', 'alguém adoece na sala')}</div>`;
                 corpo += `<div class="mb-4"><h2 class="h6 d-flex align-items-center gap-2">Sala <b>${esc(s.codigo)}</b> <span class="text-secondary small">(sessão ${s.id})</span> ${atalho}</h2>
-<p class="small text-secondary mb-1">${jogs}</p>
+<p class="small text-secondary mb-1">${jogs}</p>${catastrofes}
 <table class="table table-sm table-dark align-middle"><thead><tr><th>porta</th><th>tipo</th><th>nível</th><th>pergunta</th><th></th></tr></thead>
 <tbody>${linhas}</tbody></table></div>`;
             }
@@ -318,6 +351,19 @@ ${corpo || '<p>Nenhuma sala em jogo agora.</p>'}`));
                 [sessaoId, porta, req.body.recarregar === '1']);
             await hooks.aoPular?.(sessaoId, s.codigo);
             volta(`Sala ${s.codigo}: ${r.rowCount} jogador(es) levados para a porta ${porta}.`);
+        } catch (err) { volta('Erro: ' + err.message, 'danger'); }
+    });
+
+    // ── Provocar catástrofe (teste) ──────────────────────────────────
+    // Mundo: só acontece em quem está DENTRO do mundo agora. Sala: alguém
+    // vivo adoece (precisa de 2+ jogadores). O alvo segue a mesma regra de
+    // sempre (acaso x destino) e gera o evento normalmente.
+    app.post('/admin/catastrofe', exigeAdmin, async (req, res) => {
+        const sessaoId = Number(req.body.sessao), ordem = Number(req.body.ordem), tipo = String(req.body.tipo || '');
+        const volta = (m, t) => res.redirect(`/admin/pular?m=${encodeURIComponent(m)}${t ? '&tipo=' + t : ''}`);
+        try {
+            const ok = await hooks.aoCatastrofe?.(sessaoId, ordem, tipo);
+            volta(ok ? `Catástrofe "${tipo}" provocada.` : 'Não deu: ninguém no Mundo agora, ou menos de 2 jogadores vivos na sala.', ok ? null : 'warning');
         } catch (err) { volta('Erro: ' + err.message, 'danger'); }
     });
 

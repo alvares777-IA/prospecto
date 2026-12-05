@@ -39,7 +39,8 @@
 <script>
 (function () {
   const embutido = window.parent && window.parent !== window;
-  const META = Number(document.documentElement.getAttribute('data-answer')) || 200;
+  // a meta pode vir do servidor (revezamento: o que ainda falta para a equipe)
+  let META = Number(document.documentElement.getAttribute('data-answer')) || 200;
   document.getElementById('meta').textContent = META;
 
   const CELL = 20, COLS = 20, ROWS = 16;
@@ -99,7 +100,7 @@
   const FRUTAS_NIVEL = 8;
   const $nivel = document.getElementById('nivel');
   const textoControles = () =>
-    `Setas para mover. Não bata na parede, nos blocos nem em você mesma. Cada fruta dá +${ganhoFruta}% de energia.`;
+    `Setas para mover. Não bata na parede, nos blocos nem em você mesma.` + (ganhoFruta > 0 ? ` Cada fruta dá +${ganhoFruta}% de energia.` : '');
 
   function novoJogo() {
     FimJogo.esconder();
@@ -165,6 +166,7 @@
     if (d.tipo === 'config') {
       if (Number.isFinite(d.valores?.fruta)) ganhoFruta = d.valores.fruta;
       if (Number.isFinite(d.valores?.niveis) && d.valores.niveis >= 1) niveis = Math.floor(d.valores.niveis);
+      if (Number.isFinite(d.valores?.meta) && d.valores.meta > 0) { META = d.valores.meta; document.getElementById('meta').textContent = META; }
       atualizarHud();
       if (!fimDeJogo && pontos === 0) avisar(textoControles(), 'info');
       return;

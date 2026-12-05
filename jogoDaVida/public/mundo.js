@@ -181,6 +181,18 @@ const Mundo = (() => {
             if (confirmarSaida()) sair(true);
         });
         s.on('mundo_aviso', ({ texto, tipo, fixo }) => aviso(texto, tipo, fixo));
+        s.on('mundo_catastrofe', ({ tipo, texto, alvos }) => {
+            const meu = eu && alvos?.includes(meuJogador()?.nome);
+            aviso(texto + (alvos?.length ? ` (${alvos.join(', ')})` : ''), meu || tipo === 'terremoto' ? 'danger' : 'warning');
+            feedMundo(`⚠️ ${texto}`);
+            if (tipo === 'terremoto') piscarAte = performance.now() + 900;
+            if (typeof somPedido === 'function') somPedido();
+        });
+        s.on('mundo_sino', ({ tipo, em }) => {
+            const nome = { terremoto: 'um terremoto', virus: 'um vírus', doenca: 'uma doença' }[tipo] || 'algo';
+            aviso(`🔔 O sino da Torre tocou: vem ${nome} em ${em}s.`, 'info');
+            feedMundo(`🔔 o sino avisou: ${nome} em ${em}s`);
+        });
         s.on('mundo_bau_som', ({ item, id }) => { if (ativo) somDeposito(item, id === eu?.jogadorId ? 1 : 0.3); });
         s.on('mundo_socorro', ({ nome, de }) => {
             if (eu && de === eu.jogadorId) return;
@@ -620,6 +632,9 @@ Sair mesmo assim?`);
         if (j.preso || j.desmaiado) {
             ctx.font = 'bold 13px system-ui'; ctx.fillStyle = Math.floor(ts / 400) % 2 ? '#ef4444' : '#fff';
             ctx.fillText(j.preso ? 'SOCORRO!' : 'desmaiado', sx, topo - 18);
+        } else if (j.doente || j.infectado) {
+            ctx.font = 'bold 12px system-ui'; ctx.fillStyle = j.doente ? '#f59e0b' : '#a3e635';
+            ctx.fillText(j.doente ? '🤒 doente' : '🦠 vírus', sx, topo - 18);
         }
         if (j.rean > 0) {   // comendo para levantar
             ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(sx - 16, sy + 4, 32, 5);
@@ -719,7 +734,9 @@ Sair mesmo assim?`);
         const outros = [...jogadores.values()].filter(j => j.id !== eu.jogadorId);
         if (!outros.length) $js.append('<li class="text-secondary">Ninguém mais neste mundo agora.</li>');
         for (const j of outros) {
-            const st = j.preso ? ' <span class="badge text-bg-danger">preso</span>' : j.desmaiado ? ' <span class="badge text-bg-warning">desmaiado</span>' : '';
+            const st = j.preso ? ' <span class="badge text-bg-danger">preso</span>' : j.desmaiado ? ' <span class="badge text-bg-warning">desmaiado</span>'
+                : j.doente ? ' <span class="badge text-bg-warning" title="botão direito com comida, de perto, cura">doente</span>'
+                : j.infectado ? ' <span class="badge text-bg-success" title="botão direito com comida, de perto, cura">vírus</span>' : '';
             const $li = $(`<li class="d-flex align-items-center gap-2 mb-1"><span class="mundo-bolinha" style="background:${corDe(j.id)}"></span><span class="flex-grow-1">${escapeHtml(j.nome)}${st}</span></li>`);
             $('<button type="button" class="btn btn-sm btn-outline-success">')
                 .text(`Doar ${NOME_ITEM[itemSel].toLowerCase()}`)
@@ -748,6 +765,7 @@ Sair mesmo assim?`);
         if (!$ps.children().length) $ps.append('<li class="text-secondary small">Nenhum pedido aberto.</li>');
         $('#mundo-btn-socorro').prop('disabled', pedidos.some(p => p.de === eu.jogadorId && !p.fechado));
         $('#mundo-btn-sacar').prop('disabled', !(bau.inv?.[itemSel] > 0));
+        $('#mundo-btn-legar').prop('disabled', !(eu.inv[itemSel] > 0));
     }
 
     const escapeHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -912,6 +930,7 @@ Sair mesmo assim?`);
     // ── botões do painel ──────────────────────────────────────────────
     $(document).on('change', 'input[name=mundo-qtd]', function () { qtdSel = this.value; });
     $(document).on('click', '#mundo-btn-sacar', () => sock.emit('mundo_bau', { operacao: 'sacar', item: itemSel, modo: qtdSel }));
+    $(document).on('click', '#mundo-btn-legar', () => sock.emit('mundo_legar', { item: itemSel, modo: qtdSel }));
     $(document).on('mousedown', '#mundo-btn-comer', comecarComer);
     $(document).on('mouseup mouseleave', '#mundo-btn-comer', pararComer);
     $(document).on('click', '#mundo-btn-ajuda', () => { if (ativo) mostrarAjuda(false); });

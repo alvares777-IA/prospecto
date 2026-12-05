@@ -112,3 +112,12 @@ export function buscar(socketId) {
     }
     return null;
 }
+
+// Salas com sessão gravada (aguardando ou em jogo) — para o outbox do destino.
+export function comSessao() {
+    const out = [];
+    for (const [codigo, m] of meta) {
+        if (m.sessaoId && m.estado !== 'encerrada') out.push({ codigo, sessaoId: m.sessaoId });
+    }
+    return out;
+}

@@ -269,3 +269,24 @@ export async function encerrarSessoes() {
         [HOST],
     );
 }
+
+// Na subida do processo: presenças deste servidor que ficaram abertas (o
+// processo anterior caiu sem carimbar a saída). O estado vivo morreu com ele.
+export async function fecharPresencasOrfas() {
+    const r = await pool.query(
+        `UPDATE presenca p SET dt_saida = now()
+           FROM sessao s
+          WHERE s.id = p.sessao_id AND s.servidor_host = $1 AND p.dt_saida IS NULL`,
+        [HOST],
+    );
+    if (r.rowCount) console.log(`[persistencia] ${r.rowCount} presença(s) órfã(s) fechada(s)`);
+}
+
+// Fôlego guardado da conta agora (recarga incluída) — para a tela de entrada.
+export async function folegoDe(jogadorId) {
+    const r = await pool.query(
+        `SELECT folego_atual(id) AS f, param('folego_recarga_hora', NULL, NULL) AS rec
+           FROM jogador WHERE id = $1 AND anonimo = 'N'`, [jogadorId]);
+    if (!r.rows[0]) return null;
+    return { folego: Math.round(Number(r.rows[0].f)), recargaHora: Number(r.rows[0].rec) || 0 };
+}

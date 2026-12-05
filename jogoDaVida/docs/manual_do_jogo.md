@@ -1,12 +1,14 @@
 # Manual do Jogo — *Jogo da Vida* (protótipo)
 
-*Rascunho — 2026-09-01. Descreve o protótipo como ele funciona hoje.*
+*Rascunho — 2026-09-01, revisto em 2026-12-05 (fôlego, Praça, recados, desafio do dia,
+revezamento, catástrofes, temporadas e o recibo do destino). Descreve o protótipo como
+ele funciona hoje.*
 *Público: **testador** (quem roda e avalia o protótipo), não o jogador.*
 
 > **Leia isto primeiro.** A direção de design (`docs/loop_de_jogo.md`) é que
 > o jogo final **não tenha manual nem tutorial** — descobrir o que fazer é o
 > recurso mais escasso do jogo. Este documento é um **guia de teste**. A
-> parte que descreve o *destino* (seção 7) existe aqui só para o testador
+> parte que descreve o *destino* (seção 8) existe aqui só para o testador
 > entender o que está sendo medido; no jogo isso nunca aparece escrito.
 
 Todos os números abaixo são **parâmetros** (`parametro` no banco, editáveis
@@ -66,12 +68,22 @@ deu **game over** (seção 6.4) não aceita mais ninguém.
 
 ## 4. Sua energia
 
-Você tem uma **energia** que vai de 0 a 100. **Todo jogo começa com 100%
-para todos** — não carrega o resultado do jogo anterior. Quem **entra com o
-jogo já em andamento** não ganha 100%: começa com a **menor energia entre
-os jogadores ainda ativos** (sem vantagem por chegar tarde). Ela persiste só
-**dentro** do jogo (entre portas e dentro de uma fase) e **não se recupera
-com o tempo** — só volta como prêmio por jogar bem.
+Você tem uma **energia** que vai de 0 a 100. Com conta, ela é o seu
+**fôlego**: **atravessa os jogos** e **recarrega devagar fora deles**
+(`folego_recarga_hora`, padrão 10% por hora — de 0 a 100 em ~10 h). Quem
+gastou tudo hoje volta amanhã. A tela de escolha de sala mostra o fôlego e
+quanto falta para encher.
+
+- Ao começar um jogo, a energia da partida **nasce do fôlego** (a conta fica
+  zerada enquanto você joga) e **volta para o fôlego** quando você sai,
+  conclui ou esgota.
+- Com pouco fôlego, a partida nasce com o **piso** (`folego_piso_entrada`,
+  padrão 25) — mas o que faltava é **emprestado**: ao devolver, ele é
+  descontado. Dá para jogar um pouco, não dá para ganhar fôlego de graça.
+- Saiu e voltou para a mesma sala: a partida retoma com o fôlego já recarregado.
+- **Anônimo:** sem fôlego guardado — entra sempre com 100% e não leva nada.
+- Dentro do jogo, a energia **não se recupera com o tempo** — só volta como
+  prêmio por jogar bem (ou por destino, seção 8).
 
 | Acontece | Efeito |
 |---|---|
@@ -87,14 +99,13 @@ com o tempo** — só volta como prêmio por jogar bem.
   doar energia** (seção 6.6) — aí você volta na hora. Se **todos** os
   jogadores que ainda precisam jogar travarem em 0 e ninguém doar, a sala
   dá **game over** (seção 6.4).
-- **Anônimo:** igual — começa com 100% e não leva nada ao sair.
 
 O topo do painel mostra a energia como barra (verde acima de 50%, amarela
 até 20%, vermelha abaixo) e um relógio da sessão.
 
-> O banco ainda guarda `jogador.energia` e o parâmetro `bonus_vitoria` (+10
-> ao concluir) grava ali, mas nada disso é lido no início do jogo — a
-> "energia que atravessa as salas" está desligada.
+> O fôlego mora em `jogador.energia` + `jogador.dt_energia`; a função
+> `folego_atual(jogador)` soma a recarga. Concluir a sala ainda soma
+> `bonus_vitoria` (+10) antes de devolver ao fôlego.
 
 ---
 
@@ -191,7 +202,7 @@ Os botões e o que cada um custa:
 
 Dar a resposta e oferecer ajuda deixam uma **marca positiva** no seu
 caráter. Recusar deixa uma **marca negativa**. As marcas ficam registradas;
-o jogo não te diz o que faz com elas (seção 7).
+o jogo não te diz o que faz com elas (seção 8).
 
 ### 6.6 Doação de energia
 
@@ -231,7 +242,9 @@ enigma aberto da fase.
 Fora das fases, o chat (o **mural de recados**) **começa fechado** e abre quando alguém te oferece
 ajuda (ou no hall). Se a **resposta de um enigma cair no chat**, todo mundo
 que está numa porta solo perde `−10%` de energia — inclusive quem escreveu.
-Quem está numa fase não é penalizado (lá o chat é livre).
+Quem está numa fase não é penalizado (lá o chat é livre). A meta em pontos
+de um jogo (ex.: "200") não conta como resposta — ela já aparece na tela de
+todos. Pôr a resposta no mural também vira fato para o destino de quem escreveu.
 
 ### 6.9 O Mundo (porta de blocos compartilhada)
 
@@ -274,7 +287,124 @@ divulgado.
 
 ---
 
-## 7. O que o jogo lembra de você (*destino*) — só para o testador
+### 6.10 Revezamento (porta de equipe)
+
+Uma porta em que a **equipe soma pontos**. Nasce **desligada**: abre quando
+a obra *A Pista* fica pronta na Praça (seção 7).
+
+- Um de cada vez **pega o bastão** (custa `revezamento_custo_volta`, padrão
+  5% de energia) e joga a Cobrinha. Ao enviar, os pontos vão para o total da
+  sala — uma volta vale no máximo `revezamento_teto_volta` (padrão 250).
+- Total ≥ meta (padrão 300): **todos** da sala passam a porta, inclusive quem
+  não correu. Quem correu leva o recurso (faísca); quem foi carregado, não.
+- Quem segura o bastão parado por mais de `revezamento_bastao_seg` (240 s)
+  perde a vez — a sala é avisada.
+- O mural fica aberto: combinar quem corre faz parte.
+
+### 6.11 Catástrofes
+
+O mundo produz separação sozinho — e com ela o dilema de voltar ou seguir.
+
+- **No Mundo**, a cada `mundo_catastrofe_seg` (60 s) de mundo ativo, um dado
+  (`mundo_catastrofe_prob`, 70%) decide se vem uma:
+  - **terremoto** (todos): todo mundo é jogado longe e buracos se abrem por perto;
+  - **vírus** (metade): anda devagar e a fome corre em dobro por `mundo_virus_seg`;
+  - **doença** (um): não minera, anda devagar, fome em dobro por `mundo_doenca_seg`.
+  Com um jogador só, só terremoto. **Cura:** outro jogador, de perto, botão
+  direito **com comida** (gasta 1). Vírus e doença também passam sozinhos com o tempo.
+- **Nas salas** (fora do Mundo), a cada `sala_doenca_seg` (300 s), um dado
+  (`sala_doenca_prob`) pode **adoecer** alguém — só com 2+ jogadores vivos.
+  Doente perde energia mais rápido (`sala_doenca_decaimento`, +2%/min) por
+  `sala_doenca_duracao_seg`. **Cura:** uma doação de energia de outra pessoa.
+- **O alvo** é em parte sorteado, em parte **destinado** (o menor saldo de
+  destino) — `catastrofe_peso_destino` (50%) é a chance de ser pelo destino.
+  O jogador nunca sabe qual foi. O dado e o modo ficam no evento
+  `SOFREU_CATASTROFE`.
+- **Sino:** depois da obra *A Torre do Sino*, o Mundo avisa
+  `catastrofe_aviso_seg` segundos antes — e o aviso é do que vai mesmo vir.
+
+### 6.12 Temporadas do Mundo e o legado
+
+- Uma **temporada** dura `temporada_dias` (7). Nela, **todas as salas jogam o
+  mesmo mapa** do Mundo: quem já jogou sabe onde está o minério.
+- Perto do baú, **"Deixar para a próxima equipe"**: o item sai do seu
+  inventário (e dos seus pontos) e vai para o **legado** da temporada.
+- A **primeira equipe** que abrir um Mundo novo depois disso encontra o
+  legado no baú (até `mundo_legado_max_pct`, 50% da meta do baú) e um aviso
+  com o nome de quem deixou. Só uma equipe recebe.
+- Quando a temporada vira, quem deixou legado aparece na Praça como
+  **lembrado** da temporada anterior.
+
+---
+
+## 7. A Praça — recursos, obras, recados e desafio do dia
+
+### 7.1 Recurso na mão: guardar ou dar à obra
+
+Cada porta **resolvida de verdade** devolve um **recurso** "na mão"
+(`enigma.recurso`, quantidade `recurso_qtd`):
+
+| Recurso | Vem de |
+|---|---|
+| 🔑 chave | enigmas de texto e interativos |
+| 🔥 faísca | jogos de reflexo e revezamento |
+| 🧱 material | Mundo (1 a cada `recurso_mundo_div` = 10 pontos levados) |
+| ⚙️ engrenagem | máquinas (TIM) |
+
+Passagem livre não dá recurso; repetir porta no modo livre também não. O
+desafio do dia dá 1 chave. Na mão, você escolhe:
+
+- **Guardar para mim** — vai para o seu estoque (fica na conta).
+- **Dar à obra** — vai para a obra atual da Praça. Se a obra não precisa
+  mais daquele recurso, o botão fica desligado (o que sobra volta para você).
+
+As duas escolhas viram fato para o destino.
+
+### 7.2 A obra
+
+A Praça é **uma só para todas as salas**. Uma obra por vez; cada uma pede
+recursos (tabela `obra`, editável no `/admin`) e, pronta, **desbloqueia algo
+para todos**:
+
+| Obra | Pede | Abre |
+|---|---|---|
+| A Fonte | 8🔑 4🔥 4🧱 | `bonus_enigma` 3 → 4 |
+| A Pista | 10🔑 8🔥 6🧱 2⚙️ | a porta do revezamento |
+| A Torre do Sino | 12🔑 8🔥 12🧱 4⚙️ | o sino que avisa catástrofes |
+| A Biblioteca | 20🔑 6🔥 6⚙️ | mais recados por porta (3 → 6) |
+
+Todos veem o progresso, quem mais ajudou e as obras prontas — também na
+tela de escolha de sala, antes de entrar.
+
+### 7.3 Loja (usos pessoais do que se guardou)
+
+| Item | Custa | Faz |
+|---|---|---|
+| Atravessar uma porta | 3🔑 | uma passagem livre |
+| Recuperar fôlego | 2🔥 | +10% de energia agora |
+| Comprar um eco | 1🔑 1⚙️ | uma pista de enigma |
+| Provisão para o Mundo | 2🧱 | entra no próximo Mundo com 3 comidas |
+
+### 7.4 Recados nas portas
+
+Ao resolver uma porta, o hall convida: **deixar um recado para quem vier
+depois — de qualquer sala**. É pista, não gabarito: recado com a resposta
+dentro é recusado. Um por pessoa por porta.
+
+Quem abre a porta vê até `recado_max_visiveis` (3) recados e, depois de
+tentar ao menos uma vez, marca **ajudou** ou **enganou**. O voto vai para o
+destino de **quem escreveu** — com as palavras do recado no recibo. Recado com
+3 "enganou" a mais que "ajudou" some.
+
+### 7.5 Desafio do dia
+
+Na tela de escolha de sala (só com conta): **o mesmo enigma para todos,
+hoje**. Até `desafio_max_tentativas` (5) tentativas. Quem acerta ganha 1
+chave na mão (aparece na próxima sala) e entra na lista do dia.
+
+---
+
+## 8. O que o jogo lembra de você (*destino*) — só para o testador
 
 Por trás dos enigmas há um **motor de destino**: regras ocultas de prêmio e
 punição avaliadas sobre o seu **histórico de atos** (ajudou, recusou,
@@ -283,9 +413,33 @@ atravessou, traiu). O jogador **nunca vê a regra** — vê só a
 ato a causou. A consequência pode chegar **depois**, até em outra sala, e
 **segue a sua conta** — não zera quando você recomeça.
 
-No protótipo atual isso está ligado numa fatia mínima (um eixo,
-"Solidariedade"; um efeito visível). Pesos, janelas, limiares e
-probabilidades **vivem em tabela** e não são divulgados — nem aqui.
+Hoje há **três eixos** (Solidariedade, Generosidade, Confiabilidade), com
+patamares para cima (prêmio) e para baixo (punição). Entram no ledger os atos
+das portas (dar a resposta, oferecer, negar ajuda, doar energia, desistir com
+alguém à frente, pôr resposta no mural, segurar a porta), do Mundo (doar,
+alimentar, resgatar, baú, socorro, proteger, cuidar, legado), da Praça
+(guardar, dar à obra), dos recados (ajudou/enganou) e do revezamento.
+
+Quando um patamar é cruzado, a **forma** é sorteada entre as opções do
+limiar e o **momento** também (`destino_atraso_min_seg`..`max`, 20–150 s).
+Chega para quem agiu — em qualquer sala, mesmo dias depois — uma janela
+**"Algo mudou."** com o efeito e o **recibo**: o ato que causou, quando, em
+que porta, com quem, e a última frase que a pessoa tinha escrito no mural
+(se houver). Atos iguais anteriores aparecem como "N vezes".
+
+O que o jogador pode receber:
+
+| Efeito | O que faz |
+|---|---|
+| ☀️ luz quente / ❄️ luz fria | o ambiente muda de tom enquanto durar o patamar |
+| ✨ passagem livre | botão "Atravessar sem o enigma" numa porta comum |
+| 🔔 eco | botão "Ouvir o eco": primeira letra de cada palavra da resposta |
+| 🌬️ fôlego extra | `efeito_folego_extra` (15%) de energia — revive quem estava caído |
+| 🚪 porta em dupla | a próxima porta não abre sozinha: outro jogador **segura** (paga `custo_segurar_porta`, 3%); sem ninguém, ou depois de `porta_espera_forcar_seg` (60 s), forçar custa `custo_forcar_porta` (15%) |
+| 🕳️ bolso furado | o próximo recurso vem pela metade |
+
+Pesos, janelas, limiares e probabilidades **vivem em tabela** e não são
+divulgados — nem aqui.
 
 Para o teste, o que importa observar:
 
@@ -296,7 +450,15 @@ Para o teste, o que importa observar:
 
 ---
 
-## 8. Situações comuns
+**Ferramentas do testador (`/admin`):** "Pular de porta" leva a sala para
+qualquer porta e, na mesma tela, **provoca agora** um terremoto, vírus ou
+doença no Mundo, ou uma doença na sala. Obras, loja, recursos, limiares e
+regras são editáveis nas tabelas. Para ver o recibo sem esperar, ponha
+`destino_atraso_min_seg` e `destino_atraso_max_seg` em 0.
+
+---
+
+## 9. Situações comuns
 
 **Perdi a conexão no meio.**
 Conta: o progresso da sala (porta e energia) fica salvo; ao voltar você
@@ -305,9 +467,11 @@ resolveu. Anônimo: perde tudo.
 
 **Minha energia zerou.**
 Você trava naquele enigma até **alguém te doar energia** (seção 6.6) — aí
-você volta na hora — ou até se recuperar jogando bem numa próxima sala. Se
-ninguém em pé sobrar na sala, é **game over** (seção 6.4). Não há
-recuperação passiva; ajuste `piso_energia` se precisar destravar os testes.
+você volta na hora — ou até o destino te devolver fôlego. Se ninguém em pé
+sobrar na sala, é **game over** (seção 6.4). Dentro da sala não há
+recuperação passiva; fora dela, o fôlego da conta recarrega com as horas
+(seção 4). Para destravar testes: `folego_recarga_hora` ou o `/admin` (pular
+de porta com energia 100%).
 
 **Corri na frente e caí sozinho numa fase.**
 É o risco de acelerar: você encara o trecho coletivo sem ninguém para
@@ -325,7 +489,7 @@ manter progresso, use uma conta.
 
 ---
 
-## 9. Glossário
+## 10. Glossário
 
 | Termo | O que é |
 |---|---|
@@ -335,7 +499,7 @@ manter progresso, use uma conta.
 | **Fase** | Um trecho de enigmas resolvidos coletivamente (`enigma.fase` no catálogo). |
 | **Hall** | Sala de espera entre portas: porta de entrada, porta de saída, avatares e mural. |
 | **Enigma** | O desafio: pergunta de texto ou página interativa. |
-| **Energia** | Recurso pessoal de 0 a 100, que segue a conta entre salas. |
+| **Energia** | Recurso pessoal de 0 a 100; com conta, é o fôlego (seção 4). |
 | **Doação** | Transferência de energia de um jogador para outro. |
 | **Desistir** | Pagar `custo_desistir` % para o jogo revelar a resposta de um enigma. |
 | **Game over** | Fim da sala quando ninguém em pé resta e nem todos concluíram. |
@@ -343,10 +507,19 @@ manter progresso, use uma conta.
 | **Recibo** | O texto que mostra qual ato causou uma consequência do destino. |
 | **Destino** | O sistema oculto de prêmio/punição sobre o histórico do jogador. |
 | **Anfitrião** | Quem criou a sala; único que inicia o jogo. |
+| **Fôlego** | A energia da conta: atravessa os jogos e recarrega devagar fora deles. |
+| **Praça** | O lugar comum a todas as salas: a obra coletiva, a loja, a temporada. |
+| **Recurso** | Chave, faísca, material ou engrenagem — o que uma porta resolvida devolve. |
+| **Obra** | O projeto coletivo da Praça; pronta, desbloqueia algo para todos. |
+| **Recado** | Pista deixada numa porta para quem vier depois, de qualquer sala. |
+| **Revezamento** | Porta em que a equipe soma os pontos de cada corrida. |
+| **Catástrofe** | Terremoto, vírus ou doença: o mundo separando as pessoas. |
+| **Temporada** | Período em que todas as salas jogam o mesmo mapa do Mundo. |
+| **Legado** | Itens deixados no Mundo para a próxima equipe da temporada. |
 
 ---
 
-## 10. Pontos ainda em aberto
+## 11. Pontos ainda em aberto
 
 - **Nome do jogo** — "Jogo da Vida" é o rótulo do protótipo, não decisão.
 - **Tom / ficção** — este texto está seco e factual. Falta a voz do mundo.

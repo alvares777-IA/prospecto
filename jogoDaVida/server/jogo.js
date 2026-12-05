@@ -12,6 +12,8 @@
 // segue sozinho. Energia continua PESSOAL o tempo todo.
 
 import { pool } from './db.js';
+import * as destino from './destino.js';
+import * as praca from './praca.js';
 import { readFileSync, existsSync } from 'node:fs';
 
 // Jogos com fases internas (ex.: TIM) podem ter a solução de cada fase em
@@ -122,23 +124,40 @@ async function contarSlots(sessaoId) {
 }
 
 // Cria a partida do jogador (porta 1) se ainda não existe.
-//   - No início do jogo (ninguém ainda com partida): energia cheia
-//     (`energia_inicial`, 100).
-//   - Entrou com o jogo já rolando: começa com a MENOR energia entre os
-//     jogadores ainda ativos (dt_fim IS NULL) — sem vantagem de chegar tarde.
-// A energia não carrega de jogos anteriores; persiste só DENTRO do jogo.
+//   - Conta: a energia da partida NASCE DO FÔLEGO da conta (que recarrega
+//     devagar fora de jogo). O fôlego passa para a partida (a conta fica
+//     zerada enquanto joga) e volta para a conta em finalizarPartida.
+//     Com pouco fôlego, a partida nasce com `folego_piso_entrada` — o que
+//     faltava é EMPRÉSTIMO, descontado na devolução (não é fôlego grátis).
+//   - Anônimo: sem fôlego guardado, entra com `energia_inicial`.
 export async function garantirPartida(sessaoId, jogadorId) {
-    await pool.query(
-        `INSERT INTO partida_jogador (sessao_id, jogador_id, energia)
-         SELECT $1, $2, COALESCE(
-                  (SELECT MIN(energia_atual(pj.id))
-                     FROM partida_jogador pj
-                    WHERE pj.sessao_id = $1 AND pj.dt_fim IS NULL),
-                  param('energia_inicial', NULL, $1))
-         ON CONFLICT (sessao_id, jogador_id) DO NOTHING`,
+    const r = await pool.query(
+        `WITH base AS (
+            SELECT j.id, j.anonimo,
+                   CASE WHEN j.anonimo = 'S' THEN param('energia_inicial', NULL, $1)
+                        ELSE folego_atual(j.id) END AS f,
+                   COALESCE(param('folego_piso_entrada', NULL, $1), 0) AS piso
+              FROM jogador j WHERE j.id = $2)
+         INSERT INTO partida_jogador (sessao_id, jogador_id, energia, emprestimo)
+         SELECT $1, id,
+                CASE WHEN anonimo = 'S' THEN f ELSE GREATEST(f, piso) END,
+                CASE WHEN anonimo = 'S' THEN 0 ELSE GREATEST(0, piso - f) END
+           FROM base
+         ON CONFLICT (sessao_id, jogador_id) DO NOTHING
+         RETURNING id`,
         [sessaoId, jogadorId],
     );
+    if (r.rowCount) {
+        // o fôlego agora está na partida
+        await pool.query(`UPDATE jogador SET energia = 0, dt_energia = now() WHERE id = $1 AND anonimo = 'N'`, [jogadorId]);
+        await aplicarFolegoGuardado(sessaoId, jogadorId);
+    }
     return estado(sessaoId, jogadorId);
+}
+
+// Carga FOLEGO_EXTRA que ficou guardada (chegou fora de partida em versões antigas).
+async function aplicarFolegoGuardado(sessaoId, jogadorId) {
+    if (await destino.gastarCarga(jogadorId, 'FOLEGO_EXTRA')) await aplicarFolego(sessaoId, jogadorId);
 }
 
 const SQL_ESTADO = `
@@ -291,13 +310,25 @@ export async function marcarLocal(sessaoId, jogadorId, noEnigma) {
 }
 
 // Voltou para a sala: o tempo que ficou fora não gasta energia (o decaimento
-// só corre com o jogador presente). O que ficou gravado em `energia` foi
-// fixado na saída (tique em disconnect), então só reinicia o relógio.
+// só corre com o jogador presente). Conta: na saída o fôlego voltou para a
+// conta e recarregou enquanto ele esteve fora — ele volta para a partida
+// (o maior dos dois: a gravação da saída pode ainda não ter terminado
+// quando a reconexão chega, e aí o fôlego da conta ainda está zerado).
 export async function retomarEnergia(sessaoId, jogadorId) {
-    await pool.query(
-        `UPDATE partida_jogador SET dt_energia = now()
-          WHERE sessao_id = $1 AND jogador_id = $2 AND dt_fim IS NULL`,
+    const r = await pool.query(
+        `UPDATE partida_jogador pj
+            SET energia = CASE WHEN j.anonimo = 'N'
+                               THEN LEAST(100, GREATEST(pj.energia, folego_atual(j.id)))
+                               ELSE pj.energia END,
+                emprestimo = CASE WHEN j.anonimo = 'N' AND folego_atual(j.id) > pj.energia THEN 0 ELSE pj.emprestimo END,
+                dt_energia = now()
+           FROM jogador j
+          WHERE j.id = pj.jogador_id AND pj.sessao_id = $1 AND pj.jogador_id = $2 AND pj.dt_fim IS NULL
+        RETURNING pj.id`,
         [sessaoId, jogadorId]);
+    if (r.rowCount) {
+        await pool.query(`UPDATE jogador SET energia = 0, dt_energia = now() WHERE id = $1 AND anonimo = 'N'`, [jogadorId]);
+    }
 }
 
 // Só aplica o decaimento (usado pelo relógio). Devolve energia atual ou null.
@@ -305,12 +336,14 @@ export async function tique(sessaoId, jogadorId) {
     return settle(sessaoId, jogadorId, 0);
 }
 
-// Grava a energia da partida de volta na energia PESSOAL do jogador (só contas;
-// anônimo some ao sair). Se concluiu todas as portas, soma `bonus_vitoria`
-// antes. Idempotente: pode ser chamada ao terminar, ao esgotar e no disconnect.
+// Devolve a energia da partida ao FÔLEGO da conta (só contas; anônimo some ao
+// sair), descontado o empréstimo do piso. Se concluiu todas as portas, soma
+// `bonus_vitoria` antes. Idempotente: pode ser chamada ao terminar, ao
+// esgotar e no disconnect — fica o maior entre o que a conta já tem
+// (recarga) e o que a partida devolve.
 export async function finalizarPartida(sessaoId, jogadorId) {
     const r = await pool.query(
-        `SELECT pj.energia AS reg, energia_atual(pj.id) AS agora, pj.dt_fim, pj.porta,
+        `SELECT pj.energia AS reg, energia_atual(pj.id) AS agora, pj.dt_fim, pj.porta, pj.emprestimo,
                 (SELECT count(*)::int FROM sessao_enigma WHERE sessao_id = pj.sessao_id) AS total
            FROM partida_jogador pj
           WHERE pj.sessao_id = $1 AND pj.jogador_id = $2`,
@@ -326,9 +359,11 @@ export async function finalizarPartida(sessaoId, jogadorId) {
         energia += bonus;
     }
     energia = Math.max(0, Math.min(100, energia));
+    const devolve = Math.max(0, energia - Number(p.emprestimo || 0));
     await pool.query(
-        `UPDATE jogador SET energia = $2 WHERE id = $1 AND anonimo = 'N'`,
-        [jogadorId, energia],
+        `UPDATE jogador SET energia = GREATEST(folego_atual(id), $2), dt_energia = now()
+          WHERE id = $1 AND anonimo = 'N'`,
+        [jogadorId, devolve],
     );
     return energia;
 }
@@ -390,6 +425,7 @@ export async function responder(sessaoId, jogadorId, resposta, ordemAlvo = null,
     if (st.terminou) return { erro: 'ja_terminou' };
     if (st.esgotado) return { erro: 'sem_energia' };
     if (st.tipo === 'mundo' && !opts.servidor) return { erro: 'via_mundo' };
+    if (st.tipo === 'revezamento' && !opts.equipe) return { erro: 'via_revezamento' };
 
     if (st.tipo === 'fase') return responderFase(sessaoId, jogadorId, st, resposta, ordemAlvo);
 
@@ -402,6 +438,8 @@ export async function responder(sessaoId, jogadorId, resposta, ordemAlvo = null,
     if (!cur.rows[0]) return { erro: 'sem_enigma' };
     const { enigma_id, resposta: correta } = cur.rows[0];
     const acertou = (st.tipo === 'mundo' && opts.equipeCompleta)
+        || opts.passagem === true
+        || opts.equipe === true          // revezamento: a equipe bateu a meta
         || acertouResposta(st.tipo, resposta, correta);
 
     const pj = await pool.query(
@@ -418,7 +456,17 @@ export async function responder(sessaoId, jogadorId, resposta, ordemAlvo = null,
         [pj.rows[0].id, sessaoId, jogadorId, st.porta, enigma_id, String(resposta).slice(0, 120), acertou],
     );
 
-    if (acertou && st.modo === 'livre') return acertoLivre(sessaoId, jogadorId, st, enigma_id, jaResolvida);
+    // resolveu de verdade (não pela passagem, nem repetindo no modo livre): um recurso "na mão"
+    let ganho = null;
+    if (acertou && !opts.passagem && !opts.equipe && !jaResolvida) {
+        ganho = await praca.criarGanho(sessaoId, jogadorId, enigma_id, st.porta,
+            st.tipo === 'mundo' ? { pontos: Number(resposta) } : {});
+    }
+
+    // o que foi resolvido agora (para o convite de deixar recado nessa porta)
+    const resolvida = acertou && !opts.passagem && !opts.equipe ? { ordem: st.porta, tipo: st.tipo } : null;
+
+    if (acertou && st.modo === 'livre') return { ...(await acertoLivre(sessaoId, jogadorId, st, enigma_id, jaResolvida)), ganho, resolvida };
 
     if (acertou) {
         const nova = st.porta + 1;
@@ -436,7 +484,7 @@ export async function responder(sessaoId, jogadorId, resposta, ordemAlvo = null,
             [sessaoId, jogadorId, nova, terminou, bonus],
         );
         const depois = await estado(sessaoId, jogadorId);
-        return { correta: true, porta: nova, terminou, energia: depois.energia };
+        return { correta: true, porta: nova, terminou, energia: depois.energia, ganho, resolvida };
     }
 
     const pen = Number((await pool.query(
@@ -562,7 +610,8 @@ async function responderFase(sessaoId, jogadorId, st, resposta, ordemAlvo) {
     )).rows[0].v) || 0;
     const energia = await settle(sessaoId, jogadorId, +bonus);
     const depois = await estado(sessaoId, jogadorId);
-    return { correta: true, resolvido: true, fase: true, ordem, energia, faseCompleta: depois.faseCompleta };
+    const ganho = await praca.criarGanho(sessaoId, jogadorId, enigma_id, ordem);
+    return { correta: true, resolvido: true, fase: true, ordem, energia, faseCompleta: depois.faseCompleta, ganho };
 }
 
 // Prosseguir a partir de uma fase concluída: pula para depois do trecho.
@@ -594,6 +643,7 @@ export async function desistirEnigma(sessaoId, jogadorId, ordemAlvo = null, nive
     if (st.terminou) return { erro: 'ja_terminou' };
     if (st.esgotado) return { erro: 'sem_energia' };
     if (st.tipo === 'mundo') return { erro: 'via_mundo' };
+    if (st.tipo === 'revezamento') return { erro: 'via_revezamento' };
 
     let ordem, enigmaId;
     if (st.tipo === 'fase') {
@@ -637,6 +687,7 @@ export async function desistirEnigma(sessaoId, jogadorId, ordemAlvo = null, nive
     if (orgulho) {
         await marcarCarater(sessaoId, jogadorId, 'negativo',
             'preferiu a resposta do jogo a pedir a um parceiro', st.porta);
+        destino.registrar(sessaoId, { tipoEvento: 'DESISTIU_ORGULHO', ator: jogadorId, valor: custo, porta: st.porta });
     }
     return { resposta, energia, custo, ordem, solucao, nivel: solucao ? Number(nivel) : null };
 }
@@ -644,7 +695,7 @@ export async function desistirEnigma(sessaoId, jogadorId, ordemAlvo = null, nive
 // Pedir ajuda: custo do próprio pedinte. Devolve { energia, porta }.
 export async function pedirAjuda(sessaoId, jogadorId) {
     const st = await estado(sessaoId, jogadorId);
-    if (!st || st.terminou || st.esgotado || st.tipo === 'mundo') return { erro: 'indisponivel' };
+    if (!st || st.terminou || st.esgotado || st.tipo === 'mundo' || st.tipo === 'revezamento') return { erro: 'indisponivel' };
     const enigmaId = await enigmaIdDaPorta(sessaoId, st.porta);
     const custo = Number((await pool.query(
         `SELECT param('custo_pedir_ajuda', $1, $2) AS v`, [enigmaId, sessaoId],
@@ -661,7 +712,7 @@ export async function pedirAjuda(sessaoId, jogadorId) {
 // porta em que ELE está. Devolve { energiaDe, resposta, portaPara } ou { erro }.
 export async function darAjuda(sessaoId, deJogadorId, paraJogadorId) {
     const alvo = await estado(sessaoId, paraJogadorId);
-    if (!alvo || alvo.terminou || alvo.tipo === 'mundo') return { erro: 'alvo_indisponivel' };
+    if (!alvo || alvo.terminou || alvo.tipo === 'mundo' || alvo.tipo === 'revezamento') return { erro: 'alvo_indisponivel' };
     const enigmaId = await enigmaIdDaPorta(sessaoId, alvo.porta);
     if (!enigmaId) return { erro: 'sem_enigma' };
 
@@ -678,6 +729,7 @@ export async function darAjuda(sessaoId, deJogadorId, paraJogadorId) {
         [sessaoId, deJogadorId, paraJogadorId, alvo.porta],
     );
     await marcarCarater(sessaoId, deJogadorId, 'positivo', 'deu a resposta ao parceiro', alvo.porta);
+    destino.registrar(sessaoId, { tipoEvento: 'DEU_RESPOSTA', ator: deJogadorId, alvo: paraJogadorId, valor: custo, porta: alvo.porta });
     return { energiaDe, resposta: resp, portaPara: alvo.porta };
 }
 
@@ -691,6 +743,7 @@ export async function oferecerAjuda(sessaoId, deJogadorId, paraJogadorId) {
         [sessaoId, deJogadorId, paraJogadorId, alvo.porta],
     );
     await marcarCarater(sessaoId, deJogadorId, 'positivo', 'ofereceu ajuda', alvo.porta);
+    destino.registrar(sessaoId, { tipoEvento: 'OFERECEU_AJUDA', ator: deJogadorId, alvo: paraJogadorId, porta: alvo.porta });
     return { portaPara: alvo.porta };
 }
 
@@ -714,13 +767,16 @@ export async function recusarAjuda(sessaoId, deJogadorId, paraJogadorId) {
     );
     await marcarCarater(sessaoId, deJogadorId, 'negativo',
         'negou ajuda e ganhou a energia do parceiro', alvo.porta);
+    destino.registrar(sessaoId, { tipoEvento: 'NEGOU_AJUDA', ator: deJogadorId, alvo: paraJogadorId, valor: ganho, porta: alvo.porta });
     return { energia, portaPara: alvo.porta };
 }
 
 // Doar energia a outro jogador. Transfere `doacao_energia` %, limitado pela
 // energia do doador e pelo teto de 100 do alvo. Sem concluir, destrava o alvo
 // esgotado. Devolve { valor, energiaDe, energiaPara, revivido } ou { erro }.
-export async function doarEnergia(sessaoId, deJogadorId, paraJogadorId) {
+// opts.cuidar: o alvo está doente — doar é cuidar, e vale mesmo com ele cheio
+// (quem doa paga do mesmo jeito; o que passar de 100 se perde).
+export async function doarEnergia(sessaoId, deJogadorId, paraJogadorId, opts = {}) {
     if (deJogadorId === paraJogadorId) return { erro: 'alvo_invalido' };
     const de = await estado(sessaoId, deJogadorId);
     const para = await estado(sessaoId, paraJogadorId);
@@ -730,7 +786,7 @@ export async function doarEnergia(sessaoId, deJogadorId, paraJogadorId) {
     const valor = Number((await pool.query(
         `SELECT param('doacao_energia', NULL, $1) AS v`, [sessaoId],
     )).rows[0].v) || 0;
-    const real = Math.max(0, Math.min(valor, de.energia, 100 - para.energia));
+    const real = Math.max(0, Math.min(valor, de.energia, opts.cuidar ? valor : 100 - para.energia));
     if (real <= 0) return { erro: 'sem_efeito' };
 
     const energiaDe = await settle(sessaoId, deJogadorId, -real);
@@ -754,6 +810,12 @@ export async function doarEnergia(sessaoId, deJogadorId, paraJogadorId) {
         [sessaoId, deJogadorId, paraJogadorId, real, para.porta],
     );
     await marcarCarater(sessaoId, deJogadorId, 'positivo', 'doou energia ao parceiro', para.porta);
+    destino.registrar(sessaoId, { tipoEvento: 'DOOU_ENERGIA', ator: deJogadorId, alvo: paraJogadorId, valor: real, porta: para.porta });
+    // quem estava caído (sem energia) e voltou: é reerguer um aliado
+    if (para.esgotado) {
+        destino.registrar(sessaoId, { tipoEvento: 'AJUDA_REERGUER', ator: deJogadorId, alvo: paraJogadorId, valor: real,
+            porta: para.porta, contexto: { como: 'energia' } });
+    }
     return { valor: real, energiaDe, energiaPara, revivido: para.esgotado };
 }
 
@@ -798,6 +860,13 @@ async function lerParamJogo(chave, padrao, enigmaId, sessaoId) {
 export async function configJogo(sessaoId, jogadorId, ordem) {
     const st = await estado(sessaoId, jogadorId);
     if (!st) return {};
+    // revezamento: o jogo não dá energia por fruta, e a "meta" é o que falta para a equipe
+    if (st.tipo === 'revezamento') {
+        const r = await pool.query(
+            `SELECT e.resposta::int - COALESCE((SELECT total FROM revezamento WHERE sessao_id = $1 AND ordem = $2), 0) AS falta
+               FROM enigma e WHERE e.id = $3`, [sessaoId, st.porta, st.enigmaId]);
+        return { niveis: 1, fruta: 0, tiro: 0, grudar: 0, escudo: 0, meta: Math.max(1, Number(r.rows[0]?.falta) || 1), livre: false, concluidos: [], salvo: null };
+    }
     const en = await enigmaDoJogo(sessaoId, st, ordem);
     const cfg = { niveis: en?.niveis || 1 };
     for (const [motivo, a] of Object.entries(ACOES_ENERGIA)) {
@@ -913,7 +982,9 @@ export async function parametrosMundo(sessaoId, jogadorId) {
     if (!st || st.tipo !== 'mundo' || st.terminou) return null;
     const chaves = ['mundo_duracao_seg', 'mundo_meta_equipe', 'mundo_fome_seg', 'mundo_socorro_prazo_seg',
         'mundo_valor_minerio', 'mundo_valor_comida', 'mundo_valor_madeira', 'mundo_valor_pedra',
-        'mundo_vida_jogador', 'mundo_mob_vida_pct', 'mundo_mob_vel_pct', 'mundo_mob_dano_pct', 'mundo_mob_qtd', 'mundo_mob_max'];
+        'mundo_vida_jogador', 'mundo_mob_vida_pct', 'mundo_mob_vel_pct', 'mundo_mob_dano_pct', 'mundo_mob_qtd', 'mundo_mob_max',
+        'mundo_catastrofe_seg', 'mundo_catastrofe_prob', 'catastrofe_peso_destino', 'catastrofe_aviso_seg',
+        'mundo_virus_seg', 'mundo_doenca_seg', 'mundo_legado_max_pct'];
     const r = await pool.query(
         `SELECT k, param(k, $1, $2) AS v FROM unnest($3::text[]) AS k`,
         [st.enigmaId, sessaoId, chaves],
@@ -937,6 +1008,12 @@ export async function parametrosMundo(sessaoId, jogadorId) {
             velPct: p.mundo_mob_vel_pct || 100, danoPct: p.mundo_mob_dano_pct || 100,
             qtdInicial: p.mundo_mob_qtd ?? 9, qtdMax: Math.max(p.mundo_mob_max ?? 12, p.mundo_mob_qtd ?? 0),
         },
+        catastrofe: {
+            seg: p.mundo_catastrofe_seg ?? 60, prob: p.mundo_catastrofe_prob ?? 0.7,
+            pesoDestino: p.catastrofe_peso_destino ?? 0.5, avisoSeg: p.catastrofe_aviso_seg ?? 0,
+            virusSeg: p.mundo_virus_seg ?? 45, doencaSeg: p.mundo_doenca_seg ?? 90,
+        },
+        legadoMaxPct: p.mundo_legado_max_pct ?? 50,
     };
 }
 
@@ -950,10 +1027,10 @@ async function enigmaIdDaPorta(sessaoId, ordem) {
 
 // Uma resposta caiu no chat? Se sim, desconta de TODOS os jogadores em jogo.
 // Devolve { acertou, penalidade, jogadores:[{jogadorId, energia}] } ou { acertou:false }.
-export async function penalizarSpoiler(sessaoId, texto) {
+export async function penalizarSpoiler(sessaoId, texto, autorId = null) {
     const linhas = (await pool.query(
         `SELECT e.resposta FROM sessao_enigma se JOIN enigma e ON e.id = se.enigma_id
-          WHERE se.sessao_id = $1 AND e.tipo <> 'mundo'`, [sessaoId],
+          WHERE se.sessao_id = $1 AND e.tipo NOT IN ('mundo', 'jogo', 'revezamento')`, [sessaoId],
     )).rows;
     if (!linhas.length) return { acertou: false };
 
@@ -978,6 +1055,9 @@ export async function penalizarSpoiler(sessaoId, texto) {
     for (const jid of alvos) {
         jogadores.push({ jogadorId: jid, energia: await settle(sessaoId, jid, -pen) });
     }
+    // a frase do mural NÃO vai no contexto: ela contém a resposta
+    if (autorId) destino.registrar(sessaoId, { tipoEvento: 'SPOILER_CHAT', ator: autorId, valor: pen, semFrase: true,
+        contexto: { atingidos: alvos.length } });
     return { acertou: true, penalidade: pen, jogadores };
 }
 
@@ -986,3 +1066,111 @@ export async function penalizarSpoiler(sessaoId, texto) {
 const norm = s => String(s ?? '')
     .normalize('NFD').replace(/[̀-ͯ]/g, '')
     .toLowerCase().replace(/[^a-z0-9]/g, '');
+
+// ── Efeitos do destino que mudam o jogo ─────────────────────────────
+// (o motor decide QUANDO e QUAL; aqui só o que cada efeito faz)
+
+// Portas "comuns": um enigma que o jogador resolve sozinho. Mundo, fase e
+// revezamento são coletivos — passagem, eco e tranca não se aplicam a eles.
+export const PORTA_COMUM = new Set(['texto', 'html', 'jogo', 'aritmetica']);
+
+// PASSAGEM_LIVRE: atravessa a porta aberta sem o enigma (gasta a carga).
+// Conta como resolvida — passa pelo mesmo caminho de uma resposta certa.
+export async function usarPassagem(sessaoId, jogadorId) {
+    const st = await estado(sessaoId, jogadorId);
+    if (!st || st.terminou || st.esgotado) return { erro: 'indisponivel' };
+    if (!PORTA_COMUM.has(st.tipo)) return { erro: 'nao_cabe' };
+    if (!(await destino.gastarCarga(jogadorId, 'PASSAGEM_LIVRE'))) return { erro: 'sem_carga' };
+    destino.registrar(sessaoId, { tipoEvento: 'USOU_PASSAGEM', ator: jogadorId, porta: st.porta, semFrase: true });
+    return responder(sessaoId, jogadorId, '[passagem]', null, { passagem: true });
+}
+
+// ECO: uma pista anônima do enigma aberto — a primeira letra de cada palavra
+// da resposta e o tamanho do resto. Vale na porta comum e no enigma de fase.
+export async function ouvirEco(sessaoId, jogadorId, ordemAlvo = null) {
+    const st = await estado(sessaoId, jogadorId);
+    if (!st || st.terminou || st.esgotado) return { erro: 'indisponivel' };
+    let ordem;
+    if (st.tipo === 'fase') {
+        ordem = Number(ordemAlvo);
+        const alvo = st.enigmas.find(e => e.ordem === ordem);
+        if (!alvo || alvo.resolvido) return { erro: 'ordem_invalida' };
+    } else {
+        ordem = st.porta;
+    }
+    const en = (await pool.query(
+        `SELECT e.tipo, e.resposta FROM sessao_enigma se JOIN enigma e ON e.id = se.enigma_id
+          WHERE se.sessao_id = $1 AND se.ordem = $2`, [sessaoId, ordem])).rows[0];
+    if (!en || !['texto', 'html', 'aritmetica'].includes(en.tipo)) return { erro: 'nao_cabe' };
+    if (!(await destino.gastarCarga(jogadorId, 'ECO'))) return { erro: 'sem_carga' };
+    destino.registrar(sessaoId, { tipoEvento: 'OUVIU_ECO', ator: jogadorId, porta: st.porta, semFrase: true });
+    return { ordem, pista: mascarar(en.resposta) };
+}
+
+export function mascarar(resposta) {
+    return String(resposta).trim().split(/(\s+)/).map(p => {
+        if (/^\s+$/.test(p)) return ' ';
+        const chars = [...p];
+        return chars.map((c, i) => (i === 0 || !/[\p{L}\p{N}]/u.test(c)) ? c : '·').join('');
+    }).join('');
+}
+
+// FOLEGO_EXTRA: devolve energia. Com partida viva nesta sala (inclusive caído
+// sem energia, que volta ao jogo), entra na partida; senão vai para o fôlego
+// guardado da conta. Devolve a energia da partida, ou null se foi para o fôlego.
+export async function aplicarFolego(sessaoId, jogadorId, valorFixo = null) {
+    const valor = valorFixo != null ? Number(valorFixo) : Number((await pool.query(
+        `SELECT param('efeito_folego_extra', NULL, $1) AS v`, [sessaoId])).rows[0].v) || 0;
+    const total = await contarSlots(sessaoId);
+    const r = await pool.query(
+        `UPDATE partida_jogador
+            SET energia = LEAST(100, GREATEST(0, energia_atual(id)) + $3),
+                dt_energia = now(),
+                dt_fim = NULL
+          WHERE sessao_id = $1 AND jogador_id = $2 AND porta <= $4
+        RETURNING energia`, [sessaoId, jogadorId, valor, total]);
+    if (r.rows[0]) return Number(r.rows[0].energia);
+    await somarFolego(jogadorId, valor);
+    return null;
+}
+
+// Paga um custo de energia definido por parâmetro (segurar/forçar porta...).
+// Devolve { energia, custo } ou { erro }.
+export async function pagar(sessaoId, jogadorId, chaveParam) {
+    const st = await estado(sessaoId, jogadorId);
+    if (!st || st.terminou || st.esgotado) return { erro: 'indisponivel' };
+    const custo = Number((await pool.query(
+        `SELECT param($1, NULL, $2) AS v`, [chaveParam, sessaoId])).rows[0].v) || 0;
+    if (st.energia < custo) return { erro: 'sem_energia' };
+    const energia = await settle(sessaoId, jogadorId, -custo);
+    if (energia === null) return { erro: 'indisponivel' };
+    return { energia, custo };
+}
+
+// Fôlego guardado na conta (fora de partida). Anônimo não tem.
+export async function somarFolego(jogadorId, valor) {
+    const r = await pool.query(`SELECT ajustar_folego($1, $2) AS f`, [jogadorId, valor]);
+    return r.rows[0]?.f == null ? null : Number(r.rows[0].f);
+}
+
+
+// Um parâmetro resolvido para a sala (sala -> global), com padrão.
+export async function paramSala(chave, sessaoId, padrao = null) {
+    const v = (await pool.query(`SELECT param($1, NULL, $2) AS v`, [chave, sessaoId])).rows[0].v;
+    return v == null ? padrao : Number(v);
+}
+
+// Para outros módulos (recados, desafio do dia): mesma regra de acerto e de
+// "a resposta está neste texto?" usada nas portas e no mural.
+export const confere = (tipo, resposta, correta) => acertouResposta(tipo, resposta, correta);
+export function contemResposta(texto, resposta) {
+    const r = norm(resposta);
+    if (!r) return false;
+    const tokens = new Set(String(texto).split(/[^\p{L}\p{N}]+/u).map(norm).filter(Boolean));
+    return tokens.has(r) || (/\s/.test(resposta) && norm(texto).includes(r));
+}
+
+// Tira energia direto (doença na sala). Devolve a nova energia, ou null.
+export async function drenar(sessaoId, jogadorId, valor) {
+    return settle(sessaoId, jogadorId, -Math.abs(Number(valor) || 0));
+}
